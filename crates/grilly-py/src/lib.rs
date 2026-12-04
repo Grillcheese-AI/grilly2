@@ -427,6 +427,27 @@ fn linear(
         .map_err(err)
 }
 
+/// A LoRA layer's forward in one launch, given `u = input @ A^T`
+/// (grilly_torch::lora, docs/decode.md): `linear(input, weight, bias) + linear(u, lora_b) * scale`.
+/// Inference only: nothing is recorded for autograd.
+#[pyfunction]
+#[pyo3(signature = (input, weight, bias, u, lora_b, scale))]
+fn linear_lora(
+    py: Python<'_>,
+    input: &PyTensor,
+    weight: &PyTensor,
+    bias: Option<&PyTensor>,
+    u: &PyTensor,
+    lora_b: &PyTensor,
+    scale: f32,
+) -> PyResult<PyTensor> {
+    py.detach(|| {
+        grilly_torch::lora::linear_lora(&input.inner, &weight.inner, bias.map(|b| &b.inner), &u.inner, &lora_b.inner, scale)
+    })
+    .map(wrap)
+    .map_err(err)
+}
+
 /// Grad mode of the calling thread (`torch.is_grad_enabled`).
 #[pyfunction]
 fn is_grad_enabled() -> bool {
@@ -462,6 +483,7 @@ fn _C(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(relu, m)?)?;
     m.add_function(wrap_pyfunction!(add, m)?)?;
     m.add_function(wrap_pyfunction!(linear, m)?)?;
+    m.add_function(wrap_pyfunction!(linear_lora, m)?)?;
     m.add_function(wrap_pyfunction!(is_grad_enabled, m)?)?;
     m.add_function(wrap_pyfunction!(swap_grad_mode, m)?)?;
     m.add_function(wrap_pyfunction!(push_saved_tensor_hooks, m)?)?;

@@ -34,11 +34,33 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 
-from .. import Tensor, no_grad
+from .. import Tensor, _C, is_grad_enabled, no_grad
 from .. import nn
 from ..nn import functional as F
 
 __all__ = ["LoRALinear", "apply_lora_", "lora_parameters", "population"]
+
+
+_FUSED = False
+
+
+def fused_lora(on: "bool | None" = None) -> bool:
+    """Whether a :class:`LoRALinear` outside autograd runs as two launches, ``u = A(x)`` then the base product
+    with the low-rank term in its epilogue (``grilly._C.linear_lora``; docs/decode.md, section 3), instead of
+    five. Off by default. With ``on``, set it and return the value it replaces."""
+    global _FUSED
+    old = _FUSED
+    if on is not None:
+        _FUSED = bool(on)
+    return old
+
+
+def linear_lora(x: Tensor, weight: Tensor, bias, u: Tensor, lora_b: Tensor, scale: float) -> Tensor:
+    """``F.linear(x, weight, bias) + F.linear(u, lora_b) * scale`` in one launch (``u = x @ A^T`` given), outside
+    autograd. Rounds as that expression does; bit-identical to it where its ``F.linear(u, lora_b)`` runs the tiled
+    kernel (docs/decode.md, section 3)."""
+    return Tensor._wrap(_C.linear_lora(x._t, weight._t, None if bias is None else bias._t, u._t, lora_b._t,
+                                       float(scale)))
 
 
 class LoRALinear(nn.Module):
@@ -72,6 +94,8 @@ class LoRALinear(nn.Module):
 
             return population_lora(x, self.weight, self.lora_A.weight, self.lora_B.weight,
                                    self.scaling, self._population, self._sigma, self.bias)
+        if _FUSED and not is_grad_enabled() and getattr(type(self.weight), "_grilly_linear", None) is None:
+            return linear_lora(x, self.weight, self.bias, self.lora_A(x), self.lora_B.weight, self.scaling)
         return F.linear(x, self.weight, self.bias) + self.lora_B(self.lora_A(x)) * self.scaling
 
     def factors(self) -> list:

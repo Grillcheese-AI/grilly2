@@ -137,7 +137,34 @@ pub const LINEAR_BACKWARD: Kernel = Kernel {
     local_size: [16, 16, 1],
 };
 
-pub const ALL: &[Kernel] = &[RELU, RELU_BACKWARD, LINEAR, GEMV, LINEAR_BACKWARD];
+/// [`GEMV`] with a low-rank term in its epilogue: `out = x @ W^T (+ b) + scale * (u @ Bl^T)`.
+/// Bindings: x, W, b, u, Bl, out. Push: {rows, in, out, has_bias, rank, scale bits}.
+pub const GEMV_LORA: Kernel = Kernel {
+    shader: "g2-gemv-lora",
+    bindings: 6,
+    push_words: 6,
+    local_size: [64, 1, 1],
+};
+
+/// [`LINEAR`] with the same low-rank epilogue as [`GEMV_LORA`].
+pub const LINEAR_LORA: Kernel = Kernel {
+    shader: "g2-linear-lora",
+    bindings: 6,
+    push_words: 6,
+    local_size: [16, 16, 1],
+};
+
+/// Whether `linear` (and `linear_lora`) takes the gemv kernel for `rows` rows: the by-shape rule when
+/// [`gemv_by_shape`] is on, rows alone ([`gemv_rows`]) when it is off.
+pub fn use_gemv(rows: usize, in_features: usize, out_features: usize) -> bool {
+    if gemv_by_shape() {
+        gemv_fits(rows, in_features, out_features)
+    } else {
+        rows <= gemv_rows()
+    }
+}
+
+pub const ALL: &[Kernel] = &[RELU, RELU_BACKWARD, LINEAR, GEMV, LINEAR_BACKWARD, GEMV_LORA, LINEAR_LORA];
 
 /// Block-sparse attention forward (g2-flash-fwd.glsl). Bindings: q, k, v,
 /// bits, kv_count, kv_list, out, lse. Push: {B, H, L, S, D, Dv, scale, mb,

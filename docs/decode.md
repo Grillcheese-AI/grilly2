@@ -77,3 +77,33 @@ On the 450M's talk seat (64 sampled tokens; the CPU shared with another job, so 
 arm is the slower for it): 1 row 39.1 to 24.6 ms a step; 4 rows 53.1 to 37.4 ms; with
 the kernel option of section 1 as well, 23.9 and 32.3 ms.
 
+## 3. A LoRA layer in two launches: `grilly.infer.lora.fused_lora(True)`
+
+An unfused `LoRALinear` is five launches: the base product, A, B, the scale and the
+add. With `fused_lora(True)`, outside autograd, it is two: `u = A(x)`, then
+`linear_lora(x, W, b, u, B, scale)`. That second launch runs the kernel `linear` would
+take for the base (`g2-gemv-lora` or `g2-linear-lora`), with the low-rank dot, its scale
+and the add in the epilogue. The op is generic: any linear layer plus a low-rank term
+whose input is given.
+
+**Summation order.** The epilogue sums the rank-r dot serially from zero with fma, as the
+tiled kernel sums a K of 16 or less. It then multiplies by the scale and adds, with
+`precise` so the compiler does not contract the two into one fma. So it rounds as the
+unfused layer does, and it is bit-identical to that layer wherever the layer's `B(u)`
+runs the tiled kernel. Under `gemv_by_shape` it always does, because a short input never
+takes gemv (`tests/python/test_lora_fused.py`, both base kernels, with and without a
+bias). By rows alone, a 1-row `B(u)` takes gemv, whose tree sums in another order. The
+results then agree within a dot product's error of float64, not bit for bit.
+
+Merging the adapter into the base weight would make it one launch. It is not done here:
+it changes the model's numbers.
+
+On the 450M's talk seat (64 tokens, a median of 5 decodes, one prompt; the CPU shared):
+
+| step, ms | off | kernel (1) | replay (2) | fused (3) | all |
+|---|---|---|---|---|---|
+| 1 row | 37.5 | 36.9 | 23.4 | 30.9 | 21.0 |
+| 4 rows | 53.4 | 47.8 | 36.8 | 44.4 | 30.2 |
+
+Greedy and seeded sampled tokens were the same as off in every arm.
+
