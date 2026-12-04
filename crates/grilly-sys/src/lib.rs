@@ -13,6 +13,47 @@ pub const GC_MEM_UPLOAD: u32 = 1;
 pub const GC_MEM_READBACK: u32 = 2;
 pub const GC_MEM_DEVICE_PERSISTENT: u32 = 3;
 
+pub const GC_PROFILE_DISPATCH: u32 = 0;
+pub const GC_PROFILE_COPY: u32 = 1;
+pub const GC_PROFILE_FILL: u32 = 2;
+pub const GC_PROFILE_SUBMIT: u32 = 3;
+pub const GC_PROFILE_DOWNLOAD: u32 = 4;
+pub const GC_PROFILE_UPLOAD: u32 = 5;
+pub const GC_PROFILE_NO_GPU: u64 = u64::MAX;
+
+/// `gc_profile_event` (gc_shim.h): one recorded command, submit or transfer.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct gc_profile_event {
+    pub kind: u32,
+    pub label: u32,
+    pub batch: u64,
+    pub t_ns: u64,
+    pub host_ns: u64,
+    pub wait_ns: u64,
+    pub gpu_ns: u64,
+    pub bytes: u64,
+    pub groups: [u32; 3],
+    pub name: [c_char; 64],
+}
+
+impl Default for gc_profile_event {
+    fn default() -> Self {
+        Self {
+            kind: 0,
+            label: 0,
+            batch: 0,
+            t_ns: 0,
+            host_ns: 0,
+            wait_ns: 0,
+            gpu_ns: 0,
+            bytes: 0,
+            groups: [0; 3],
+            name: [0; 64],
+        }
+    }
+}
+
 #[repr(C)]
 pub struct gc_ctx {
     _private: [u8; 0],
@@ -134,6 +175,16 @@ extern "C" {
     ) -> i32;
     pub fn gc_fill(ctx: *mut gc_ctx, dst: gc_buf, offset: u64, bytes: u64, word: u32) -> i32;
     pub fn gc_submit(ctx: *mut gc_ctx) -> i32;
+    pub fn gc_profile_start(ctx: *mut gc_ctx, per_batch: u32, gpu: *mut u32) -> i32;
+    pub fn gc_profile_label(ctx: *mut gc_ctx, label: u32) -> i32;
+    pub fn gc_profile_stop(ctx: *mut gc_ctx, n: *mut u64) -> i32;
+    pub fn gc_profile_events(
+        ctx: *mut gc_ctx,
+        first: u64,
+        n: u64,
+        out: *mut gc_profile_event,
+        untimed: *mut u64,
+    ) -> i32;
 }
 
 /// The message for the most recent failing `gc_*` call on this thread.

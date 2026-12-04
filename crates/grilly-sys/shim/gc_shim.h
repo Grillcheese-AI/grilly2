@@ -125,6 +125,42 @@ int32_t gc_submit_stats_get(gc_ctx* ctx, gc_submit_stats* out);
 /* Start persistent_peak again from what is alive now, to measure one phase. */
 int32_t gc_persistent_peak_reset(gc_ctx* ctx);
 
+/* The profiler (docs/profile.md): off until gc_profile_start. One event per
+   recorded command, submit, download and upload, with the host's time, the
+   card's own time for a recorded command (two timestamps around it), and the
+   caller's label at the time. */
+#define GC_PROFILE_DISPATCH 0
+#define GC_PROFILE_COPY 1
+#define GC_PROFILE_FILL 2
+#define GC_PROFILE_SUBMIT 3
+#define GC_PROFILE_DOWNLOAD 4
+#define GC_PROFILE_UPLOAD 5
+#define GC_PROFILE_NO_GPU UINT64_MAX /* no timestamp: not a recorded command, or none on this queue */
+
+typedef struct gc_profile_event {
+    uint32_t kind;      /* GC_PROFILE_* */
+    uint32_t label;     /* gc_profile_label's value when the event happened */
+    uint64_t batch;     /* the batch it was recorded in (its submit closes it) */
+    uint64_t t_ns;      /* host clock at the call, from gc_profile_start */
+    uint64_t host_ns;   /* host time in the call (a submit: handing the batch to the queue) */
+    uint64_t wait_ns;   /* a submit: the host's wait for the batch; else 0 */
+    uint64_t gpu_ns;    /* the card's time for a recorded command, or GC_PROFILE_NO_GPU */
+    uint64_t bytes;     /* a copy, fill, download or upload */
+    uint32_t groups[3]; /* a dispatch's workgroups */
+    char name[64];      /* a dispatch's shader */
+} gc_profile_event;
+
+/* Start (or restart, dropping the events kept so far) with timestamps for up
+   to `per_batch` commands a batch. `gpu` (may be null) is set to 1 when the
+   compute queue gives timestamps, 0 when it does not. */
+int32_t gc_profile_start(gc_ctx* ctx, uint32_t per_batch, uint32_t* gpu);
+int32_t gc_profile_label(gc_ctx* ctx, uint32_t label);
+/* Stop; `n` (may be null): the events kept. They stay until the next start. */
+int32_t gc_profile_stop(gc_ctx* ctx, uint64_t* n);
+/* Copy events [first, first + n) out. `untimed` (may be null): commands past
+   the per-batch capacity, recorded without timestamps. */
+int32_t gc_profile_events(gc_ctx* ctx, uint64_t first, uint64_t n, gc_profile_event* out, uint64_t* untimed);
+
 #ifdef __cplusplus
 }
 #endif

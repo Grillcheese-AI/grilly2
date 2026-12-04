@@ -579,6 +579,45 @@ fn flash_tiles(py: Python<'_>, mask: &PyTensor) -> PyResult<Vec<PyTensor>> {
         .map_err(err)
 }
 
+/// Start the default device's profiler (docs/profile.md); True when the card
+/// gives timestamps.
+#[pyfunction]
+#[pyo3(signature = (per_batch = 4096))]
+fn profile_start(per_batch: u32) -> PyResult<bool> {
+    grilly_core::Device::default_device()
+        .and_then(|d| d.profile_start(per_batch))
+        .map_err(err)
+}
+
+/// The label the next profile events carry.
+#[pyfunction]
+fn profile_label(label: u32) -> PyResult<()> {
+    grilly_core::Device::default_device()
+        .and_then(|d| d.profile_label(label))
+        .map_err(err)
+}
+
+/// Stop the profiler: (events as tuples, commands recorded untimed). A tuple
+/// is (kind, label, batch, t_ns, host_ns, wait_ns, gpu_ns or None, bytes,
+/// (gx, gy, gz), name).
+#[pyfunction]
+fn profile_stop(py: Python<'_>) -> PyResult<(Bound<'_, pyo3::types::PyList>, u64)> {
+    let (events, untimed) = grilly_core::Device::default_device()
+        .and_then(|d| d.profile_stop())
+        .map_err(err)?;
+    let out = pyo3::types::PyList::empty(py);
+    for e in events {
+        let name = unsafe { std::ffi::CStr::from_ptr(e.name.as_ptr()) }
+            .to_string_lossy()
+            .into_owned();
+        let gpu = (e.gpu_ns != u64::MAX).then_some(e.gpu_ns);
+        let row = (e.kind, e.label, e.batch, e.t_ns, e.host_ns, e.wait_ns, gpu, e.bytes,
+                   (e.groups[0], e.groups[1], e.groups[2]), name);
+        out.append(row)?;
+    }
+    Ok((out, untimed))
+}
+
 /// Submission counters of the default device (CLAUDE.md §11), as a dict.
 #[pyfunction]
 fn submit_stats(py: Python<'_>) -> PyResult<Bound<'_, pyo3::types::PyDict>> {
@@ -746,6 +785,9 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(flex_attention, m)?)?;
     m.add_function(wrap_pyfunction!(flash_tiles, m)?)?;
     m.add_function(wrap_pyfunction!(submit_stats, m)?)?;
+    m.add_function(wrap_pyfunction!(profile_start, m)?)?;
+    m.add_function(wrap_pyfunction!(profile_label, m)?)?;
+    m.add_function(wrap_pyfunction!(profile_stop, m)?)?;
     m.add_class::<PyCommandGraph>()?;
     m.add_function(wrap_pyfunction!(begin_capture, m)?)?;
     m.add_function(wrap_pyfunction!(end_capture, m)?)?;

@@ -30,6 +30,7 @@ fn launch_blocking() -> bool {
 /// Submission counters (`Device::submit_stats`), for diagnosing throughput
 /// and pool growth: see CLAUDE.md §11 on the fence timeout.
 pub use sys::gc_submit_stats as SubmitStats;
+pub use sys::gc_profile_event as ProfileEvent;
 
 /// Memory class of a GPU buffer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -314,6 +315,38 @@ impl Device {
     /// the next phase's high-water mark can be read on its own.
     pub fn reset_persistent_peak(&self) -> Result<()> {
         check(unsafe { sys::gc_persistent_peak_reset(self.inner.ctx) })
+    }
+
+    /// Start the profiler (docs/profile.md), dropping any events kept from
+    /// before: one event per recorded command, submit and transfer, with the
+    /// card's own time for up to `per_batch` commands a batch. The open
+    /// batch is submitted first, so the profile starts on a batch boundary.
+    /// Returns whether the compute queue gives timestamps.
+    pub fn profile_start(&self, per_batch: u32) -> Result<bool> {
+        let mut state = self.lock();
+        self.flush(&mut state)?;
+        let mut gpu = 0u32;
+        check(unsafe { sys::gc_profile_start(self.inner.ctx, per_batch, &mut gpu) })?;
+        Ok(gpu != 0)
+    }
+
+    /// The label the next events carry (the caller's own numbering).
+    pub fn profile_label(&self, label: u32) -> Result<()> {
+        let _state = self.lock();
+        check(unsafe { sys::gc_profile_label(self.inner.ctx, label) })
+    }
+
+    /// Submit what is open, stop, and return the events with the number of
+    /// commands recorded past the per-batch capacity (untimed).
+    pub fn profile_stop(&self) -> Result<(Vec<ProfileEvent>, u64)> {
+        let mut state = self.lock();
+        self.flush(&mut state)?;
+        let mut n = 0u64;
+        check(unsafe { sys::gc_profile_stop(self.inner.ctx, &mut n) })?;
+        let mut out = vec![ProfileEvent::default(); n as usize];
+        let mut untimed = 0u64;
+        check(unsafe { sys::gc_profile_events(self.inner.ctx, 0, n, out.as_mut_ptr(), &mut untimed) })?;
+        Ok((out, untimed))
     }
 
     /// Run everything recorded so far and wait for it.

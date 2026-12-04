@@ -30,6 +30,7 @@
 #include "grilly/vulkan/vk_command_batch.h"
 #include "grilly/vulkan/vk_device.h"
 #include "grilly/vulkan/vk_pipeline_cache.h"
+#include "gc_profile.h"
 
 namespace {
 
@@ -58,6 +59,38 @@ struct gc_ctx {
     std::mutex mutex;
     VkPhysicalDeviceProperties props{};
     bool recording = false;
+
+    // The profiler (gc_profile.h): null until gc_profile_start; `profiling`
+    // is the one branch every hook takes when it is off.
+    std::unique_ptr<GcProfile> prof;
+    bool profiling = false;
+
+    // A command recorded into the open batch, timed on the card when the
+    // profiler is on. `h0`: when the shim call started (its host time).
+    template <class F>
+    void profiled(uint32_t kind, const char* name, uint64_t bytes, const uint32_t* groups,
+                  GcProfile::clock::time_point h0, F&& record) {
+        if (!profiling) {
+            record();
+            return;
+        }
+        size_t ev = prof->events.size();
+        gc_profile_event& e = prof->add(kind, name, h0);
+        e.bytes = bytes;
+        if (groups) std::memcpy(e.groups, groups, sizeof(e.groups));
+        bool timed = prof->before(batch.cmdBuffer());
+        record();
+        if (timed) prof->after(batch.cmdBuffer(), ev);
+        prof->events[ev].host_ns = prof->since(GcProfile::clock::now()) - prof->since(h0);
+    }
+
+    // A host-side transfer (download, upload), after it ran.
+    void hostEvent(uint32_t kind, uint64_t bytes, GcProfile::clock::time_point h0) {
+        if (!profiling) return;
+        gc_profile_event& e = prof->add(kind, nullptr, h0);
+        e.bytes = bytes;
+        e.host_ns = prof->since(GcProfile::clock::now()) - prof->since(h0);
+    }
 
     std::unordered_map<gc_buf, grilly::GrillyBuffer> buffers;
     gc_buf nextHandle = 1;
@@ -555,6 +588,7 @@ int32_t gc_upload(gc_ctx* ctx, gc_buf dst, uint64_t offset, const void* src,
         require(src != nullptr || bytes == 0, "null source pointer");
         std::lock_guard<std::mutex> lock(ctx->mutex);
         require(!ctx->recording, "gc_upload called while a batch is open");
+        auto h0 = GcProfile::clock::now();
         grilly::GrillyBuffer& buf = ctx->lookup(dst);
         require(offset <= buf.size && bytes <= buf.size - offset,
                 "upload out of bounds");
@@ -565,6 +599,7 @@ int32_t gc_upload(gc_ctx* ctx, gc_buf dst, uint64_t offset, const void* src,
         } else {
             ctx->uploadDevice(buf, offset, static_cast<const char*>(src), bytes);
         }
+        ctx->hostEvent(GC_PROFILE_UPLOAD, bytes, h0);
     });
 }
 
@@ -575,6 +610,7 @@ int32_t gc_upload_staged(gc_ctx* ctx, gc_buf dst, uint64_t offset, const void* s
         require(src != nullptr || bytes == 0, "null source pointer");
         std::lock_guard<std::mutex> lock(ctx->mutex);
         require(ctx->recording, "gc_upload_staged called without gc_begin");
+        auto h0 = GcProfile::clock::now();
         grilly::GrillyBuffer& d = ctx->lookup(dst);
         require(offset <= d.size && bytes <= d.size - offset, "upload out of bounds");
         if (bytes == 0) return;
@@ -587,7 +623,9 @@ int32_t gc_upload_staged(gc_ctx* ctx, gc_buf dst, uint64_t offset, const void* s
         std::memcpy(static_cast<char*>(block->mappedPtr) + at, src, bytes);
         vmaFlushAllocation(ctx->pool.allocator(), block->allocation, at, bytes);
         VkBufferCopy region{at, offset, bytes};
-        vkCmdCopyBuffer(ctx->batch.cmdBuffer(), block->handle, d.handle, 1, &region);
+        ctx->profiled(GC_PROFILE_UPLOAD, nullptr, bytes, nullptr, h0, [&] {
+            vkCmdCopyBuffer(ctx->batch.cmdBuffer(), block->handle, d.handle, 1, &region);
+        });
         ctx->stagedUploads += 1;
     });
 }
@@ -599,6 +637,7 @@ int32_t gc_download(gc_ctx* ctx, gc_buf srcBuf, uint64_t offset, void* dst,
         require(dst != nullptr || bytes == 0, "null destination pointer");
         std::lock_guard<std::mutex> lock(ctx->mutex);
         require(!ctx->recording, "gc_download called while a batch is open");
+        auto h0 = GcProfile::clock::now();
         grilly::GrillyBuffer& buf = ctx->lookup(srcBuf);
         require(offset <= buf.size && bytes <= buf.size - offset,
                 "download out of bounds");
@@ -607,6 +646,7 @@ int32_t gc_download(gc_ctx* ctx, gc_buf srcBuf, uint64_t offset, void* dst,
             ctx->pool.download(buf, static_cast<float*>(dst), bytes, offset);
         else
             ctx->downloadDevice(buf, offset, static_cast<char*>(dst), bytes);
+        ctx->hostEvent(GC_PROFILE_DOWNLOAD, bytes, h0);
     });
 }
 
@@ -616,6 +656,7 @@ int32_t gc_begin(gc_ctx* ctx) {
         std::lock_guard<std::mutex> lock(ctx->mutex);
         require(!ctx->recording, "gc_begin called while a batch is already open");
         ctx->batch.begin();
+        if (ctx->profiling) ctx->prof->begin(ctx->batch.cmdBuffer());
         ctx->recording = true;
     });
 }
@@ -631,6 +672,7 @@ int32_t gc_dispatch(gc_ctx* ctx, const char* shader, const gc_binding* bindings,
         require(push != nullptr || push_bytes == 0, "null push-constant data");
         std::lock_guard<std::mutex> lock(ctx->mutex);
         require(ctx->recording, "gc_dispatch called without gc_begin");
+        auto h0 = GcProfile::clock::now();
 
         const VkPhysicalDeviceLimits& lim = ctx->props.limits;
         require(push_bytes <= lim.maxPushConstantsSize, "push constants too large");
@@ -682,8 +724,11 @@ int32_t gc_dispatch(gc_ctx* ctx, const char* shader, const gc_binding* bindings,
         }
         vkUpdateDescriptorSets(ctx->device.device(), num_bindings, writes, 0, nullptr);
 
-        ctx->batch.dispatch(pipe.pipeline, pipe.layout, set, gx, gy, gz, push,
-                            push_bytes);
+        const uint32_t groups[3] = {gx, gy, gz};
+        ctx->profiled(GC_PROFILE_DISPATCH, shader, 0, groups, h0, [&] {
+            ctx->batch.dispatch(pipe.pipeline, pipe.layout, set, gx, gy, gz, push,
+                                push_bytes);
+        });
         ctx->dispatches += 1;
     });
 }
@@ -713,13 +758,16 @@ int32_t gc_copy(gc_ctx* ctx, gc_buf src, uint64_t src_offset, gc_buf dst,
         requireCtx(ctx);
         std::lock_guard<std::mutex> lock(ctx->mutex);
         require(ctx->recording, "gc_copy called without gc_begin");
+        auto h0 = GcProfile::clock::now();
         grilly::GrillyBuffer& s = ctx->lookup(src);
         grilly::GrillyBuffer& d = ctx->lookup(dst);
         require(src_offset <= s.size && bytes <= s.size - src_offset, "copy source out of bounds");
         require(dst_offset <= d.size && bytes <= d.size - dst_offset, "copy destination out of bounds");
         if (bytes == 0) return;
         VkBufferCopy region{src_offset, dst_offset, bytes};
-        vkCmdCopyBuffer(ctx->batch.cmdBuffer(), s.handle, d.handle, 1, &region);
+        ctx->profiled(GC_PROFILE_COPY, nullptr, bytes, nullptr, h0, [&] {
+            vkCmdCopyBuffer(ctx->batch.cmdBuffer(), s.handle, d.handle, 1, &region);
+        });
     });
 }
 
@@ -728,11 +776,14 @@ int32_t gc_fill(gc_ctx* ctx, gc_buf dst, uint64_t offset, uint64_t bytes, uint32
         requireCtx(ctx);
         std::lock_guard<std::mutex> lock(ctx->mutex);
         require(ctx->recording, "gc_fill called without gc_begin");
+        auto h0 = GcProfile::clock::now();
         grilly::GrillyBuffer& d = ctx->lookup(dst);
         require(offset % 4 == 0 && bytes % 4 == 0, "fill offset and size must be multiples of 4");
         require(offset <= d.size && bytes <= d.size - offset, "fill out of bounds");
         if (bytes == 0) return;
-        vkCmdFillBuffer(ctx->batch.cmdBuffer(), d.handle, offset, bytes, word);
+        ctx->profiled(GC_PROFILE_FILL, nullptr, bytes, nullptr, h0, [&] {
+            vkCmdFillBuffer(ctx->batch.cmdBuffer(), d.handle, offset, bytes, word);
+        });
     });
 }
 
@@ -786,6 +837,12 @@ int32_t gc_submit(gc_ctx* ctx) {
         ctx->waitNsLast = ns(t2 - t1);
         ctx->waitNs += ctx->waitNsLast;
         ctx->waitNsMax = std::max(ctx->waitNsMax, ctx->waitNsLast);
+        if (ctx->profiling) {
+            gc_profile_event& e = ctx->prof->add(GC_PROFILE_SUBMIT, nullptr, t0);
+            e.host_ns = ns(t1 - t0);
+            e.wait_ns = ctx->waitNsLast;
+            if (wait == VK_SUCCESS) ctx->prof->end();
+        }
         if (wait != VK_SUCCESS) {
             throw std::runtime_error("vkQueueWaitIdle failed (VkResult=" +
                                      std::to_string(wait) + ")");
@@ -802,6 +859,50 @@ int32_t gc_submit(gc_ctx* ctx) {
         // the staged copies have run, so their blocks can be filled again
         ctx->stagedBlock = 0;
         ctx->stagedUsed = 0;
+    });
+}
+
+int32_t gc_profile_start(gc_ctx* ctx, uint32_t per_batch, uint32_t* gpu) {
+    return guarded([&] {
+        requireCtx(ctx);
+        std::lock_guard<std::mutex> lock(ctx->mutex);
+        require(!ctx->recording, "gc_profile_start called while a batch is open");
+        ctx->prof = std::make_unique<GcProfile>(ctx->device.physicalDevice(), ctx->device.device(),
+                                                ctx->device.computeQueueFamily(),
+                                                ctx->props.limits.timestampPeriod, per_batch);
+        ctx->profiling = true;
+        if (gpu) *gpu = ctx->prof->gpu() ? 1u : 0u;
+    });
+}
+
+int32_t gc_profile_label(gc_ctx* ctx, uint32_t label) {
+    return guarded([&] {
+        requireCtx(ctx);
+        std::lock_guard<std::mutex> lock(ctx->mutex);
+        if (ctx->prof) ctx->prof->label = label;
+    });
+}
+
+int32_t gc_profile_stop(gc_ctx* ctx, uint64_t* n) {
+    return guarded([&] {
+        requireCtx(ctx);
+        std::lock_guard<std::mutex> lock(ctx->mutex);
+        require(!ctx->recording, "gc_profile_stop called while a batch is open");
+        ctx->profiling = false;
+        if (n) *n = ctx->prof ? ctx->prof->events.size() : 0;
+    });
+}
+
+int32_t gc_profile_events(gc_ctx* ctx, uint64_t first, uint64_t n, gc_profile_event* out, uint64_t* untimed) {
+    return guarded([&] {
+        requireCtx(ctx);
+        require(out != nullptr || n == 0, "null events");
+        std::lock_guard<std::mutex> lock(ctx->mutex);
+        require(!ctx->profiling, "gc_profile_events called while profiling");
+        uint64_t have = ctx->prof ? ctx->prof->events.size() : 0;
+        require(first <= have && n <= have - first, "events out of range");
+        if (n) std::memcpy(out, ctx->prof->events.data() + first, n * sizeof(gc_profile_event));
+        if (untimed) *untimed = ctx->prof ? ctx->prof->untimed : 0;
     });
 }
 
