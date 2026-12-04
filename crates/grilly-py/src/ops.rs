@@ -579,6 +579,28 @@ fn flash_tiles(py: Python<'_>, mask: &PyTensor) -> PyResult<Vec<PyTensor>> {
         .map_err(err)
 }
 
+/// Rows at or below which `linear` takes the gemv kernel (docs/decode.md); with
+/// `rows`, set it and return the value it replaces.
+#[pyfunction]
+#[pyo3(signature = (rows = None))]
+fn gemv_rows(rows: Option<usize>) -> PyResult<usize> {
+    match rows {
+        None => Ok(grilly_torch::kernels::gemv_rows()),
+        Some(r) => grilly_torch::kernels::set_gemv_rows(r).map_err(err),
+    }
+}
+
+/// Whether `linear` picks its kernel by rows and shape (docs/decode.md); with
+/// `on`, set it and return the value it replaces.
+#[pyfunction]
+#[pyo3(signature = (on = None))]
+fn gemv_by_shape(on: Option<bool>) -> bool {
+    match on {
+        None => grilly_torch::kernels::gemv_by_shape(),
+        Some(v) => grilly_torch::kernels::set_gemv_by_shape(v),
+    }
+}
+
 /// Start the default device's profiler (docs/profile.md); True when the card
 /// gives timestamps.
 #[pyfunction]
@@ -785,6 +807,8 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(flex_attention, m)?)?;
     m.add_function(wrap_pyfunction!(flash_tiles, m)?)?;
     m.add_function(wrap_pyfunction!(submit_stats, m)?)?;
+    m.add_function(wrap_pyfunction!(gemv_rows, m)?)?;
+    m.add_function(wrap_pyfunction!(gemv_by_shape, m)?)?;
     m.add_function(wrap_pyfunction!(profile_start, m)?)?;
     m.add_function(wrap_pyfunction!(profile_label, m)?)?;
     m.add_function(wrap_pyfunction!(profile_stop, m)?)?;

@@ -63,6 +63,66 @@ pub const GEMV: Kernel = Kernel {
 /// ever makes the large-N column worth taking.
 pub const GEMV_MAX_ROWS: usize = 2;
 
+/// The most rows `g2-gemv` serves: its accumulator loop runs to this constant (the shader's `MAX_M`).
+pub const GEMV_SHADER_ROWS: usize = 8;
+
+static GEMV_ROWS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(GEMV_MAX_ROWS);
+
+/// Rows at or below which `linear` takes [`GEMV`] (an option, [`GEMV_MAX_ROWS`] by default; docs/decode.md).
+pub fn gemv_rows() -> usize {
+    GEMV_ROWS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+static GEMV_BY_SHAPE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether `linear` picks its kernel by rows *and* shape ([`gemv_fits`]) rather than by rows alone
+/// ([`gemv_rows`]). Off by default; docs/decode.md.
+pub fn gemv_by_shape() -> bool {
+    GEMV_BY_SHAPE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Set [`gemv_by_shape`]; returns the value it replaces.
+pub fn set_gemv_by_shape(on: bool) -> bool {
+    GEMV_BY_SHAPE.swap(on, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The by-shape rule: [`GEMV`] for `rows` rows of `in_features` inputs and `out_features` outputs.
+///
+/// - **Fewer than 512 inputs: never.** gemv gives one 64-thread workgroup to each output, so a
+///   short input (a LoRA's B, whose input is its rank) leaves most threads idle. It loses at every
+///   row count, one row included: (1024, 16) 0.36x, (1024, 64) 0.57x, (1024, 256) 0.6-1.1x of
+///   the tiled kernel's speed (weights out of the cache, best of 3).
+/// - **Up to [`GEMV_MAX_ROWS`] rows: yes,** as by default.
+/// - **Fewer than 512 outputs: up to 8 rows.** The tiled kernel's grid is then out/16 x rows/16
+///   workgroups, one for a LoRA's A (16 outputs): 39 us in a decode step at 4 rows, against 23
+///   for gemv.
+/// - **65,536 outputs or more: up to 4 rows.** A vocabulary head at 4 rows: 2.11 ms, against
+///   2.95 for the tiled kernel, in the step.
+/// - **Otherwise: the tiled kernel.** In isolation gemv still wins at 4 rows: (2048, 1024)
+///   1.38x with the weights out of the card's cache, 48 us against the tiled kernel's 117 on a
+///   real model weight. Inside a 450M model's decode step, the same launches ran 120-170 us
+///   against the tiled kernel's 57-121, and the step got slower (34.9 to 38.4 ms of card time).
+///   Why is not known; the rule follows the step.
+///
+/// In that step (CubbyLLM order 0099, its talk seat, card time a step): 1 row 21.0 to 19.3 ms,
+/// 4 rows 34.9 to 30.3 ms, on an RX 6750 XT.
+pub fn gemv_fits(rows: usize, in_features: usize, out_features: usize) -> bool {
+    if in_features < 512 || rows > GEMV_SHADER_ROWS {
+        return false;
+    }
+    rows <= GEMV_MAX_ROWS || out_features < 512 || (out_features >= 65_536 && rows <= 4)
+}
+
+/// Set [`gemv_rows`]: 0 (never) to [`GEMV_SHADER_ROWS`]; returns the value it replaces.
+pub fn set_gemv_rows(rows: usize) -> grilly_core::Result<usize> {
+    if rows > GEMV_SHADER_ROWS {
+        return Err(grilly_core::Error::Shape(format!(
+            "gemv rows: at most {GEMV_SHADER_ROWS} (the shader's MAX_M), got {rows}"
+        )));
+    }
+    Ok(GEMV_ROWS.swap(rows, std::sync::atomic::Ordering::Relaxed))
+}
+
 /// Linear backward, one pass per push `pass`; each pass writes only its own
 /// output, without atomics.
 /// Bindings: grad_out, x, W, grad_x, grad_W, grad_b.

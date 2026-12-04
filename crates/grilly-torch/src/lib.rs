@@ -253,7 +253,12 @@ pub fn linear(input: &Tensor, weight: &Tensor, bias: Option<&Tensor>) -> Result<
                 Arg::Tensor(&out),
             ];
             let push = [rows, k, n, bias.is_some() as u32];
-            if group_count <= kernels::GEMV_MAX_ROWS {
+            let gemv = if kernels::gemv_by_shape() {
+                kernels::gemv_fits(group_count, in_features, out_features)
+            } else {
+                group_count <= kernels::gemv_rows()
+            };
+            if gemv {
                 // Few rows: the tiled kernel would leave most of every tile
                 // empty. One workgroup per output feature instead, which is
                 // 2-D because a vocabulary-sized `out` passes the 65535
