@@ -49,7 +49,10 @@ assign=True)`` and nothing of CubbyLLM installed (CLAUDE.md §11).
 
 Not yet: left-padded batches (the recurrence and the context mean would
 have to skip the padding), several new tokens against a non-empty state
-(chunked prefill), quantized projections and graph capture.
+(chunked prefill), quantized projections, and graph capture with memory
+layers. Without them the one-token step can be captured and replayed:
+``make_cache(graph=True)`` keeps the position on the device as well
+(docs/decode.md).
 """
 
 from __future__ import annotations
@@ -184,6 +187,10 @@ class CubbyState:
         self.mem_v_ring = [zeros((batch_size, c.window, c.hidden_size)) for _ in mem]
         self.mem_live = full((1, 1, self.capacity), float("-inf"))
         self.position = 0
+        #: the position on the device (float32, exact to 2**24), for a step that is captured and replayed
+        #: (``make_cache(graph=True)``; docs/decode.md): what the host would otherwise decide each token -- the
+        #: ring slot, the rotary row, the context mean's divisor -- comes from it. None: the host decides.
+        self.pos = None
 
     def buffers(self) -> list:
         """Every per-stream tensor, the ones ``nbytes`` counts."""
@@ -201,6 +208,8 @@ class CubbyState:
         self.live.fill_(float("-inf"))
         self.mem_live.fill_(float("-inf"))
         self.position = 0
+        if self.pos is not None:
+            self.pos.zero_()
 
     def select_rows(self, index) -> None:
         """Keep only batch rows ``index`` (int64), for a batch that has
@@ -275,8 +284,9 @@ class CubbyAttention(nn.Module):
         """One token at ``state.position``, against the ring."""
         b, _, d = x.shape
         q, k, v = self._qkv(x)
-        pos = state.position
-        cos, sin = cos.narrow(0, pos, 1), sin.narrow(0, pos, 1)
+        if state.pos is None:                                # with it, hidden() has already picked the row
+            pos = state.position
+            cos, sin = cos.narrow(0, pos, 1), sin.narrow(0, pos, 1)
         q, k = _apply_rotary(q, cos, sin), _apply_rotary(k, cos, sin)
         keys, values = state.keys[self.slot], state.values[self.slot]
         keys.index_copy_(2, slot, k.contiguous())
@@ -538,7 +548,10 @@ class CubbyForCausalLM(nn.Module, GenerationMixin):
         self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
         self._rotary = _Rotary(config.head_dim, config.rope_theta)
 
-    def make_cache(self, batch_size: int, max_length: int, keep=None) -> CubbyState:
+    #: ``generate(graph_steps=True)`` may capture this model's one-token step and replay it (docs/decode.md)
+    supports_graph_steps = True
+
+    def make_cache(self, batch_size: int, max_length: int, keep=None, graph: bool = False) -> CubbyState:
         """A :class:`CubbyState`. Without memory layers ``max_length``
         changes nothing: the state is the same size at any length. With
         them, a stream of at most ``max_length`` tokens ages at most
@@ -548,7 +561,18 @@ class CubbyForCausalLM(nn.Module, GenerationMixin):
             raise _not_yet("left-padded batches for CubbyForCausalLM")
         c = self.config
         capacity = min(c.mem_capacity, max_length - c.window) if max_length > 0 else None
-        return CubbyState(c, batch_size, capacity)
+        state = CubbyState(c, batch_size, capacity)
+        if graph:
+            # ``graph``: the position kept on the device as well, so a one-token step decides nothing on the
+            # host and can be captured; the rotary tables grown once to ``max_length``, so a replay's rows stay
+            # in the buffers it recorded. The memory layers' aging is still decided on the host: refused.
+            if c.memory_layers:
+                raise _not_yet("graph steps for CubbyForCausalLM with memory layers (mem_every > 0)")
+            if max_length <= 0:
+                raise ValueError("make_cache(graph=True) needs the most tokens the stream will hold (max_length)")
+            self._rotary.tables(max_length)
+            state.pos = zeros((1,))
+        return state
 
     def context(self, embeddings: Tensor, state: CubbyState | None) -> Tensor:
         """``ctx`` at every position of ``embeddings`` (batch, T, hidden):
@@ -556,7 +580,8 @@ class CubbyForCausalLM(nn.Module, GenerationMixin):
         t = embeddings.shape[1]
         if state is not None and state.position:
             state.ctx_sum.copy_(state.ctx_sum + embeddings.reshape(embeddings.shape[0], -1))
-            mean = (state.ctx_sum / float(state.position + 1)).unsqueeze(1)
+            count = float(state.position + 1) if state.pos is None else state.pos + 1.0
+            mean = (state.ctx_sum / count).unsqueeze(1)
         else:
             count = arange(1, t + 1, dtype=float32).unsqueeze(-1)
             mean = embeddings.cumsum(1) / count
@@ -602,7 +627,12 @@ class CubbyForCausalLM(nn.Module, GenerationMixin):
         reads = [spatial.read if spatial is not None and i == spatial.at else None for i in range(len(layers))]
         window = self.config.window
         if start:
-            slot = tensor([start % window], dtype=int64)
+            if state.pos is None:
+                slot = tensor([start % window], dtype=int64)
+            else:                                            # the same slot and row, from the device position
+                index = state.pos.to(int64)
+                slot = (state.pos % float(window)).to(int64)
+                cos, sin = cos.index_select(0, index), sin.index_select(0, index)
             state.live.index_fill_(3, slot, 0.0)
             for layer, read in zip(layers, reads):
                 x = layer.step(x, cos, sin, state, slot, read)
@@ -621,6 +651,8 @@ class CubbyForCausalLM(nn.Module, GenerationMixin):
                                                          dtype=int64), 0.0)
         if state is not None:
             state.position = start + t
+            if state.pos is not None:
+                state.pos.copy_(state.pos + float(t))
         x = self.model.adapter(x, ctx)
         if logits_to_keep:
             x = x.narrow(1, t - logits_to_keep, logits_to_keep)

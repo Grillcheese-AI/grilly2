@@ -64,6 +64,7 @@ from dataclasses import dataclass, fields, replace
 
 from .. import Tensor, _not_yet, _require_tensor, cat, int64, no_grad, tensor
 from . import logits_process, sampling
+from .._graph import graphed
 
 __all__ = ["CausalLMOutput", "GenerationConfig", "GenerationMixin"]
 
@@ -100,6 +101,9 @@ class GenerationConfig:
     #: (see the module docstring); False runs the full head. Not a
     #: transformers field.
     use_shortlist: bool = True
+    #: grilly's own: capture the model's one-token step once and replay it every token after
+    #: (``grilly.graphed``; docs/decode.md), for a model with ``supports_graph_steps``. Not a transformers field.
+    graph_steps: bool = False
 
 
 _FIELDS = {f.name for f in fields(GenerationConfig)}
@@ -175,11 +179,22 @@ class GenerationMixin:
                 streamer.end()
             return tensor(rows)
 
+        graph = bool(config.graph_steps)
+        if graph and not getattr(self, "supports_graph_steps", False):
+            raise _not_yet(f"generate(graph_steps=True) for {type(self).__name__}")
+        if graph and padded:
+            raise _not_yet("generate(graph_steps=True) with padding or compact_finished")
         with no_grad():
             if padded:
                 cache = self.make_cache(batch, total, keep=keep if keep is not None else [[1] * prompt] * batch)
+            elif graph:
+                cache = self.make_cache(batch, total, graph=True)
             else:
                 cache = self.make_cache(batch, total)
+            # with graph steps the one-token step is recorded on its second call and replayed after: the same
+            # commands over the same buffers, the drawn ids copied into the ones it read
+            step_fn = graphed(lambda step_ids: self(step_ids, past_key_values=cache, logits_to_keep=1)) if graph \
+                else None
             history = ids if config.repetition_penalty not in (None, 1.0) or processors else None
             unfinished = [True] * batch
             active = list(range(batch))  # the batch row each running row is
@@ -228,7 +243,11 @@ class GenerationMixin:
                         step_ids = tensor([[toks[r]] for r in active])
                     if history is not None:
                         history = cat([history, step_ids], 1)
-                    out = self(step_ids, past_key_values=cache, logits_to_keep=1)
+                    if step_fn is None:
+                        out = self(step_ids, past_key_values=cache, logits_to_keep=1)
+                    else:
+                        out = step_fn(step_ids)
+                        cache.position = prompt + step + 1           # a replay runs no host code: the mirror
             finally:
                 for restore in reversed(undo):  # modules get their whole batch back
                     restore()

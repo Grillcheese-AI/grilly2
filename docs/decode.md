@@ -42,3 +42,38 @@ tokens checks them itself.
 
 `gemv_rows(n)` sets the row-only switch (0 to 8, the shader's `MAX_M`). It is for
 measuring; the by-shape rule ignores it.
+
+## 2. The one-token step replayed: `generate(..., graph_steps=True)`
+
+A decode step is the host recording its commands, then the card running them, one after
+the other. On a 450M model with a LoRA on every projection, the host recorded 1,810
+commands a step, about 11 ms of a 32 ms step, while the card waited for them.
+
+`graph_steps=True` records the model's one-token step on its second call
+(`grilly.graphed`, docs/capture.md) and replays it every token after. The drawn ids are
+copied into the buffer the capture read. Sampling, logits processors and the read-back
+of the ids stay outside the recording and run as before.
+
+Replay was chosen over a submit that does not wait. Both would hide the host's time.
+Replay was already in grilly and is bit-exact (docs/capture.md), and it cuts the host's
+cost itself: about 2 us a command replayed against about 6 us recorded from Python. A
+submit that does not wait would need several batches in flight, each with its own
+descriptor pools, staging and deferred releases, in the shim, where reclaiming one of
+those too early once returned garbage (v1 `49a1a89`).
+
+**What a model needs:** `supports_graph_steps = True`, and `make_cache(batch, max_length,
+graph=True)` giving a cache whose one-token step decides nothing on the host.
+CubbyForCausalLM keeps its position on the device as well, as a float32 counter. From it
+come the ring slot (`pos % window`, exact for integral operands), the rotary row (an
+`index_select` of the row `narrow` took) and the context mean's divisor. The rotary
+tables are grown once to `max_length`. So the logits are bit-identical to the eager
+step's, and greedy and seeded sampled tokens are identical
+(`tests/python/test_cubby_graph.py`).
+
+**Refused:** memory layers (their aging is decided on the host) and padded or compacting
+batches.
+
+On the 450M's talk seat (64 sampled tokens; the CPU shared with another job, so the eager
+arm is the slower for it): 1 row 39.1 to 24.6 ms a step; 4 rows 53.1 to 37.4 ms; with
+the kernel option of section 1 as well, 23.9 and 32.3 ms.
+
