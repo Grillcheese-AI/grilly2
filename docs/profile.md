@@ -45,7 +45,11 @@ The first timestamp was at `BOTTOM_OF_PIPE` at first, and that was wrong: that c
 driver held the write until the command after it had run, so a gemv reading 8 MB was
 timed at 1.8 us against a 31 us wait. `test_the_card_times_add_up_to_the_batch_wait`
 pins the fix: the timed sum of a batch of linears is half or more of its wait (98-99%
-measured; the bug timed 6-18%).
+measured; the bug timed 6-18%). This was read on one card and driver only: the RX 6750 XT
+under AMD's Windows Vulkan driver. `TOP_OF_PIPE` then `BOTTOM_OF_PIPE` is the pairing
+the Vulkan spec describes for any queue, but another driver could place either write
+differently. On a new card, run that test first and compare a batch's timed sum with
+its wait.
 
 Timestamps need a compute queue whose `timestampValidBits` is not zero. `profile.gpu`
 says whether the queue gave them; where it does not, `gpu_ns` is `None` and the split is
