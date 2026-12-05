@@ -117,28 +117,44 @@ def graphed(fn=None, *, max_graphs: int = 8, enabled: bool = True):
     if not enabled:
         return fn
 
-    captured: collections.OrderedDict = collections.OrderedDict()
-    seen: collections.OrderedDict = collections.OrderedDict()
+    return _Run(fn, max_graphs)
 
-    @functools.wraps(fn)
-    def run(*args, **kwargs):
+
+class _Run:
+    """What :func:`graphed` returns. An object, not a closure: a closure that counts on its own attributes names
+    itself, and that cycle kept every finished wrapper -- its recordings, the buffers they hold, and whatever ``fn``
+    closes over -- until Python's cycle collector ran (a decode loop held gigabytes of finished decodes' recordings on
+    the card that way)."""
+
+    def __init__(self, fn, max_graphs: int) -> None:
+        functools.update_wrapper(self, fn)
+        self._fn, self._max = fn, max_graphs
+        self.captured: collections.OrderedDict = collections.OrderedDict()
+        self._seen: collections.OrderedDict = collections.OrderedDict()
+        self.graphs = self.captures = self.replays = self.misses = 0
+
+    def __get__(self, obj, objtype=None):
+        """Bound like a function when it decorates a method."""
+        return self if obj is None else functools.partial(self, obj)
+
+    def __call__(self, *args, **kwargs):
         key = (_signature(args), _signature(kwargs))
-        held = captured.get(key)
+        held = self.captured.get(key)
         if held is not None:
-            captured.move_to_end(key)
+            self.captured.move_to_end(key)
             fresh: list = []
             _tensors((args, kwargs), fresh)
-            run.replays += 1
+            self.replays += 1
             return held.replay(fresh)
 
-        if key not in seen:
+        if key not in self._seen:
             # first sighting: run it, and remember the shape. A step whose
             # shapes never repeat never pays for a recording.
-            seen[key] = True
-            while len(seen) > 4 * max_graphs:
-                seen.popitem(last=False)
-            run.misses += 1
-            return fn(*args, **kwargs)
+            self._seen[key] = True
+            while len(self._seen) > 4 * self._max:
+                self._seen.popitem(last=False)
+            self.misses += 1
+            return self._fn(*args, **kwargs)
 
         fresh = []
         _tensors((args, kwargs), fresh)
@@ -148,16 +164,12 @@ def graphed(fn=None, *, max_graphs: int = 8, enabled: bool = True):
         kept_args, kept_kwargs = _rebuild((args, kwargs), iter(kept))
         _C.begin_capture()
         try:
-            outputs = fn(*kept_args, **kept_kwargs)
+            outputs = self._fn(*kept_args, **kept_kwargs)
         except BaseException:
             _C.end_capture()  # never leave a capture open on the device
             raise
-        captured[key] = _Graphed(kept, outputs, _C.end_capture())
-        while len(captured) > max_graphs:
-            captured.popitem(last=False)
-        run.graphs, run.captures = len(captured), run.captures + 1
+        self.captured[key] = _Graphed(kept, outputs, _C.end_capture())
+        while len(self.captured) > self._max:
+            self.captured.popitem(last=False)
+        self.graphs, self.captures = len(self.captured), self.captures + 1
         return outputs
-
-    run.graphs = run.captures = run.replays = run.misses = 0
-    run.captured = captured
-    return run

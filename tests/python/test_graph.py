@@ -230,3 +230,34 @@ def test_a_replayed_ring_slot_follows_the_position_counter():
     assert g.replays >= 3
     # steps 4 and 5 wrapped onto slots 0 and 1
     assert (ring.numpy()[:, 0] == [5.0, 6.0, 3.0, 4.0]).all()
+
+
+def test_a_wrapper_is_freed_without_the_cycle_collector():
+    """No reference cycle through the wrapper: dropping it frees its recordings (and the buffers they hold) at once."""
+    import gc
+    import weakref
+    x = grilly.ones(4)
+    gc.disable()
+    try:
+        step = grilly.graphed(lambda t: t * 2.0 + 1.0)
+        for _ in range(3):
+            step(x)
+        assert step.replays == 1 and step.graphs == 1
+        recording = weakref.ref(next(iter(step.captured.values())))
+        del step
+        assert recording() is None
+    finally:
+        gc.enable()
+
+
+def test_it_binds_like_a_function_on_a_method():
+    class Twice:
+        @grilly.graphed
+        def __call__(self, t):
+            return t * 2.0
+
+    x, f = grilly.ones(3), Twice()
+    for _ in range(3):
+        got = f(x)
+    assert got.tolist() == [2.0, 2.0, 2.0]
+

@@ -97,3 +97,20 @@ def test_memory_layers_and_padding_are_refused():
     plain = model_of()
     with pytest.raises(NotImplementedError, match="padding"):    # Cubby refuses padding before graph steps
         plain.generate(grilly.tensor([[5, 9]]), max_new_tokens=3, graph_steps=True, compact_finished=True)
+
+
+
+def test_a_finished_decode_lets_its_recording_go(model, replays):
+    """A recording holds every buffer its step named, and the wrapper holds the cache: both go when generate returns,
+    without the cycle collector. A self-referencing wrapper once kept them until it ran, gigabytes over a few hundred
+    decodes on the card."""
+    import gc
+    import weakref
+    gc.disable()
+    try:
+        model.generate(grilly.tensor([[5, 9, 14, 2]] * 2), max_new_tokens=12, graph_steps=True)
+        assert replays[-1].replays > 0
+        gone = weakref.ref(replays.pop())
+        assert gone() is None
+    finally:
+        gc.enable()
