@@ -21,7 +21,7 @@ untouched.
 | kernel | does | covers |
 |---|---|---|
 | `g2-unary` | `f(x; a, b)` per element, in place or not | neg, abs, sign, exp, log, sqrt, rsqrt, tanh, sigmoid, sin, cos, scalar + - * / pow, clamp, gelu, isfinite/isinf/isnan |
-| `g2-binary` | `op(a, b)` with torch broadcasting (up to 6 dims) | + - * / pow, maximum, minimum, comparisons |
+| `g2-binary` | `op(a, b)` with torch broadcasting (up to 6 dims); `/` correctly rounded (`div_ieee`: operands scaled to [1, 2), `div_rn`, IEEE zeros, infinities and NaNs) | + - * / pow, maximum, minimum, comparisons |
 | `g2-reduce` | sum / mean / max / min along a strided axis, a thread per (output, chunk of the axis); few outputs split the axis and finish in a second pass | sum, mean, amax, amin over non-last dims, the backward of broadcasting, bias / weight gradients |
 | `g2-reduce-rows` | the same along contiguous rows, a workgroup per row (or per chunk of a long row, finished by a second pass) | the last-dim reductions under softmax and log_softmax; full sums |
 | `g2-copy` | strided gather/scatter | transpose, permute, expand, slicing, cat, stack, `__setitem__` |
@@ -52,6 +52,7 @@ untouched.
 | `g2-quantize-q4` | group-wise asymmetric int4 of a float32 weight, torchao's formula, correctly rounded division | `quantize_(model, Int4WeightOnlyConfig())` |
 | `g2-linear-q4` | `x @ dequantize(q)^T + bias`, a scale and zero point per group, unpacked in the kernel; 64 threads per output feature, 32 levels per 16-byte load | `F.linear` on an `Int4Tensor` weight |
 | `g2-dequantize-q4` | `q * scale + min` back to float32 | any other use of an `Int4Tensor`; its linear's input gradient |
+| `g2-snn-gif` | a GIF neuron (multi-bit spikes 0..L, soft reset, adaptive threshold) through a time-first run, one thread a neuron looping over the steps; each piece held `hold` steps and its spikes counted; split into launches of at most 2,048 steps; numpy's float32 order, uncontracted, correctly rounded division; forward only | `grilly.snn.GIFNode` |
 | `g2-attn-decode` | one query token against a KV cache's filled positions, a workgroup per (batch, head), grouped-query attention by index | `grilly.infer.cache.KVCache.attend` |
 | `g2-attn-decode-split`, `g2-attn-decode-merge` | the same over a slice of the cache per workgroup, returning each slice's (max, sum, unnormalized output), then combining them ("flash decoding") | `KVCache.attend` once the cache is long enough to split |
 | `g2-sample` | next-token sampling, a workgroup of 1024 per row: repetition penalty, temperature, top-k (radix select), top-p (binary search over values), inverse-CDF draw; no sort; candidates in shared memory when they fit | `grilly.infer.sampling`, `torch.multinomial` |
@@ -123,19 +124,28 @@ worth knowing before writing `==` in a test. Measured against numpy over
 | op | max ULP from numpy |
 |---|---:|
 | add, subtract, multiply | **0** (bit-exact) |
-| divide | **2** |
+| divide (`/`, tensor or scalar over tensor) | **0** for normal operands and quotients (since the `gif` branch: `div_ieee`; was **2**) |
 | reciprocal, sqrt | **1** |
 
 This is the hardware behaving to spec, not a kernel bug: Vulkan requires
 `OpFDiv` to be within 2.5 ULP and `OpSqrt` within 3.0, and only add,
 subtract and multiply are required to be correctly rounded. CUDA's `/` is
-correctly rounded by default, so **an expression containing a divide will
-not match torch bit for bit, and one built only from + - * will.**
+correctly rounded by default. grilly2's elementwise `/` now is too
+(`div_ieee` in `g2-common.glsl`: both operands scaled to [1, 2), `div_rn`'s
+Newton and Markstein steps through `fma`, a power-of-two rescale; zeros,
+infinities and NaNs written out by IEEE's rules, a subnormal flushed as the
+card flushes it). Native division was a reciprocal and a multiply: besides
+the 2 ulp, 3e38 / 3e38 came out 0 and inf / 3e38 NaN. Measured against
+torch over 65,536 random pairs spanning 1e-30..1e30 and the special values:
+0 of 56,730 normal quotients differ (`tests/python/test_snn_gif.py`). A
+divide inside another kernel (a reduction's mean, a softmax) is that
+kernel's own and still follows the table's old row unless it calls `div_rn`.
 
 Two consequences:
 
-- a grilly-against-torch test (CLAUDE.md §9 case (b)) over anything with a
-  divide in it cannot assert `0`, and the reason is this table rather than
+- a grilly-against-torch test (CLAUDE.md §9 case (b)) over
+  anything with a native divide in it (inside a kernel that does not call
+  `div_rn`) cannot assert `0`, and the reason is this table rather than
   "float32";
 - a grilly-against-grilly test (case (a)) is unaffected — the same kernel
   on the same hardware gives the same answer every time, whatever that

@@ -25,7 +25,12 @@
 //! expansion. Those are ordinary tensor expressions and they stay in
 //! Python, the same way `grilly.vsa`'s bipolar and holographic algebras
 //! did. A crate earns its place by holding a kernel.
+//!
+//! [`gif`] is the other kernel: a multi-bit neuron with an adaptive
+//! threshold, run through a whole timeline in one dispatch (forward only).
 
+pub mod gif;
 pub mod lif;
 
+pub use gif::GifConfig;
 pub use lif::{step, Reset, StepConfig, Surrogate};

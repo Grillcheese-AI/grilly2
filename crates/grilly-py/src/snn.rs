@@ -1,5 +1,6 @@
 //! Bindings for grilly-snn. The Python-facing API is python/grilly/snn/.
 
+use grilly_snn::gif::{self, GifConfig};
 use grilly_snn::lif::{self, Reset, StepConfig, Surrogate};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -50,7 +51,37 @@ fn snn_lif_step(
         .map_err(err)
 }
 
+/// A GIF neuron through a time-first run: `x` (pieces, ...) from state
+/// `(v, theta)`, each piece held `hold` steps. Returns `(spikes summed over
+/// each piece's steps, v', theta')`. Forward only.
+#[pyfunction]
+#[pyo3(signature = (x, v, theta, levels, decay, threshold, alpha, hold))]
+#[allow(clippy::too_many_arguments)]
+fn snn_gif_run(
+    py: Python<'_>,
+    x: &PyTensor,
+    v: &PyTensor,
+    theta: &PyTensor,
+    levels: u32,
+    decay: f32,
+    threshold: f32,
+    alpha: f32,
+    hold: u32,
+) -> PyResult<(PyTensor, PyTensor, PyTensor)> {
+    let config = GifConfig {
+        levels,
+        decay,
+        threshold,
+        alpha,
+        hold,
+    };
+    py.detach(|| gif::run(&x.inner, &v.inner, &theta.inner, config))
+        .map(|(o, v, t)| (wrap(o), wrap(v), wrap(t)))
+        .map_err(err)
+}
+
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(snn_gif_run, m)?)?;
     m.add_function(wrap_pyfunction!(snn_lif_step, m)?)?;
     Ok(())
 }
