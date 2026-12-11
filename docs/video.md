@@ -229,6 +229,30 @@ second from a 30 fps clip (60 is real time):
 | 1920×1080 | 72 | 47 | 164 |
 | 1280×720 | 129 | 82 | 313 |
 
+**Tried and not adopted: half precision.** The usual advice for this
+card is a channel-packed FP16 convolution: four channels to an
+`f16vec4`, a direct 3x3 loop, two pixels per invocation. That shader was
+compiled as proposed and timed against the float32 tiled kernel on this
+network's layers (RX 6750 XT, per layer):
+
+| layer (3×3, C → C) | float32 tiled | FP16 packed, direct |
+|---|---:|---:|
+| 16 channels at 960×576 | 1.23 ms | 1.57 ms |
+| 32 channels at 240×144 | 0.18 ms | 0.65 ms |
+| 64 channels at 120×72 | 0.18 ms | 0.65 ms |
+| 96 channels at 60×36 | 0.17 ms | 0.18 ms |
+| 128 channels at 30×18 | 0.16 ms | 0.14 ms |
+| 192 channels at 15×9 | 0.23 ms | 0.13 ms |
+| 64 channels at 480×270 | 1.91 ms | 20.1 ms |
+
+Half precision halves the bytes a direct convolution moves, but not how
+often it moves them: every output still fetches its own inputs and
+weights from VRAM, where a tile fetches each once and shares it. It
+loses wherever the time is. It wins on the two smallest layers, where a
+tile's chunks run one after another with most of the GPU idle; a kernel
+of that shape for those layers is worth about a millisecond a frame.
+Whether 16-bit *tiles* would beat 32-bit ones is not measured.
+
 **Limits.**
 
 - Inference only. Training RIFE needs `grid_sample`'s gradient with
