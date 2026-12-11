@@ -106,7 +106,113 @@ fn video_interpolate(
     .map_err(err)
 }
 
+/// The frames, their features and the warp grid, as the RIFE kernels take them.
+#[pyclass(name = "RifeSources", module = "grilly._C", frozen)]
+pub struct PyRifeSources {
+    img0: grilly_core::Tensor,
+    img1: grilly_core::Tensor,
+    feat0: grilly_core::Tensor,
+    feat1: grilly_core::Tensor,
+    base_x: grilly_core::Tensor,
+    base_y: grilly_core::Tensor,
+    per_pixel: [f32; 2],
+}
+
+#[pymethods]
+impl PyRifeSources {
+    #[new]
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        img0: &PyTensor,
+        img1: &PyTensor,
+        feat0: &PyTensor,
+        feat1: &PyTensor,
+        base_x: &PyTensor,
+        base_y: &PyTensor,
+        ppx: f32,
+        ppy: f32,
+    ) -> Self {
+        PyRifeSources {
+            img0: img0.inner.clone(),
+            img1: img1.inner.clone(),
+            feat0: feat0.inner.clone(),
+            feat1: feat1.inner.clone(),
+            base_x: base_x.inner.clone(),
+            base_y: base_y.inner.clone(),
+            per_pixel: [ppx, ppy],
+        }
+    }
+}
+
+impl PyRifeSources {
+    fn borrow(&self) -> grilly_video::rife::Sources<'_> {
+        grilly_video::rife::Sources {
+            img0: &self.img0,
+            img1: &self.img1,
+            feat0: &self.feat0,
+            feat1: &self.feat1,
+            base_x: &self.base_x,
+            base_y: &self.base_y,
+            per_pixel: self.per_pixel,
+        }
+    }
+}
+
+/// One RIFE block's input (g2-rife-assemble).
+#[pyfunction]
+#[pyo3(signature = (src, state, hs, ws, s, t))]
+fn video_rife_assemble(
+    py: Python<'_>,
+    src: &PyRifeSources,
+    state: Option<&PyTensor>,
+    hs: usize,
+    ws: usize,
+    s: f64,
+    t: f32,
+) -> PyResult<PyTensor> {
+    let state = state.map(|t| t.inner.clone());
+    py.detach(|| grilly_video::rife::assemble(&src.borrow(), state.as_ref(), hs, ws, s, t))
+        .map(wrap)
+        .map_err(err)
+}
+
+/// A RIFE block's output folded into the state (g2-rife-update).
+#[pyfunction]
+#[pyo3(signature = (raw, state, h, w, s))]
+fn video_rife_update(
+    py: Python<'_>,
+    raw: &PyTensor,
+    state: Option<&PyTensor>,
+    h: usize,
+    w: usize,
+    s: f64,
+) -> PyResult<PyTensor> {
+    let (raw, state) = (raw.inner.clone(), state.map(|t| t.inner.clone()));
+    py.detach(|| grilly_video::rife::update(&raw, state.as_ref(), h, w, s))
+        .map(wrap)
+        .map_err(err)
+}
+
+/// RIFE's generated frame from the final state (g2-rife-blend).
+#[pyfunction]
+fn video_rife_blend(
+    py: Python<'_>,
+    src: &PyRifeSources,
+    state: &PyTensor,
+    out_h: usize,
+    out_w: usize,
+) -> PyResult<PyTensor> {
+    let state = state.inner.clone();
+    py.detach(|| grilly_video::rife::blend(&src.borrow(), &state, out_h, out_w))
+        .map(wrap)
+        .map_err(err)
+}
+
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_class::<PyRifeSources>()?;
+    m.add_function(wrap_pyfunction!(video_rife_assemble, m)?)?;
+    m.add_function(wrap_pyfunction!(video_rife_update, m)?)?;
+    m.add_function(wrap_pyfunction!(video_rife_blend, m)?)?;
     m.add_function(wrap_pyfunction!(video_motion, m)?)?;
     m.add_function(wrap_pyfunction!(video_interpolate, m)?)?;
     m.add_function(wrap_pyfunction!(yuv420_to_rgb, m)?)?;

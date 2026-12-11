@@ -162,10 +162,33 @@ def default_weights() -> _Path:
 
 
 class Rife:
-    """A loaded RIFE network. Call it with two frames."""
+    """A loaded RIFE network. Call it with two frames.
 
-    def __init__(self, net, *, scale: float = 1.0):
-        self.net, self.scale = net, float(scale)
+    With ``fused=True`` (the default) the network runs through kernels
+    that fold its elementwise work into the convolutions and into three
+    passes per block (see crates/grilly-video/src/rife.rs). The frame is
+    the plain network's, bit for bit; it only arrives sooner.
+    ``fused=False`` runs ``define``'s network as written.
+
+    The padded copy and encoder features of the two most recent frames are
+    kept, so a stream pays for each frame once, not once per pair.
+    """
+
+    #: flow scales the network's size arithmetic is exact for
+    SCALES = (0.25, 0.5, 1.0, 2.0, 4.0)
+
+    def __init__(self, net, *, scale: float = 1.0, fused: bool = True):
+        self.net, self.fused = net, bool(fused)
+        self.scale = self._check_scale(scale)
+        self._frames: dict = {}       # id(frame) -> (frame, version, step, padded, features)
+        self._bases: dict = {}        # (h, w) -> (base_x, base_y, ppx, ppy)
+
+    @classmethod
+    def _check_scale(cls, scale) -> float:
+        scale = float(scale)
+        if scale not in cls.SCALES:
+            raise ValueError(f"scale must be one of {cls.SCALES}, got {scale}")
+        return scale
 
     def __call__(self, a, b, t: float = 0.5, *, scale: float | None = None):
         """The frame at time ``t`` between ``a`` (0) and ``b`` (1): (3, H, W)
@@ -173,23 +196,95 @@ class Rife:
         the network's size multiple and the result cropped back."""
         import grilly as g
 
-        scale = self.scale if scale is None else float(scale)
-        a, b = g.video._frames(a, "a"), g.video._frames(b, "b")
-        if tuple(a.shape) != tuple(b.shape):
-            raise ValueError(f"frames differ in shape: {tuple(a.shape)} and {tuple(b.shape)}")
-        single = a.dim() == 3
-        if single:
-            a, b = a.unsqueeze(0), b.unsqueeze(0)
-        h, w = a.shape[2], a.shape[3]
+        scale = self.scale if scale is None else self._check_scale(scale)
         step = int(round(64 / scale))
-        ph, pw = -h % step, -w % step
         with g.no_grad():
-            if ph or pw:
-                a, b = _pad(a, ph, pw), _pad(b, ph, pw)
-            out = self.net(a, b, t, scale)
-            if ph or pw:
-                out = out[:, :, :h, :w]
+            pa, single, (h, w) = self._prepared(a, "a", step)
+            pb, single_b, size_b = self._prepared(b, "b", step)
+            if single != single_b or size_b != (h, w) or tuple(pa[0].shape) != tuple(pb[0].shape):
+                raise ValueError("frames differ in shape")
+            if self.fused:
+                out = self._fused(pa, pb, float(t), scale, h, w)
+            else:
+                out = self.net(pa[0], pb[0], t, scale)
+                if tuple(out.shape[2:]) != (h, w):
+                    out = out[:, :, :h, :w]
         return out[0] if single else out
+
+    # -- per-frame work, kept for the next pair --------------------------
+
+    def _prepared(self, frame, what: str, step: int):
+        """((padded frame, its encoder features or None), was it unbatched,
+        (height, width)) for ``frame``, from the cache when it has been
+        seen."""
+        import grilly as g
+
+        version = getattr(frame, "_version", None)
+        hit = self._frames.get(id(frame))
+        if hit is not None and hit[0] is frame and hit[1] == version and hit[2] == step:
+            return hit[3], hit[4], hit[5]
+        x = g.video._frames(frame, what)
+        single = x.dim() == 3
+        if single:
+            x = x.unsqueeze(0)
+        h, w = x.shape[2], x.shape[3]
+        ph, pw = -h % step, -w % step
+        if ph or pw:
+            x = _pad(x, ph, pw)
+        prepared = (x, self._encode(x) if self.fused else None)
+        while len(self._frames) >= 2:
+            self._frames.pop(next(iter(self._frames)))
+        self._frames[id(frame)] = (frame, version, step, prepared, single, (h, w))
+        return prepared, single, (h, w)
+
+    def _conv(self, x, conv, *, beta=None, residual=None, slope=0.2):
+        """``conv`` with what follows it folded in (``_C.conv2d_fused``)."""
+        from grilly import Tensor, _C
+
+        return Tensor._wrap(_C.conv2d_fused(
+            x._t, conv.weight._t, conv.bias._t, list(conv.stride), list(conv.padding), list(conv.dilation),
+            conv.groups, None if beta is None else beta._t, None if residual is None else residual._t, slope))
+
+    def _encode(self, x):
+        from grilly.nn import functional as F
+
+        e = self.net.encode
+        x = self._conv(self._conv(self._conv(x, e.cnn0), e.cnn1), e.cnn2)
+        return F.conv_transpose2d(x, e.cnn3.weight, e.cnn3.bias, 2, 1)
+
+    def _base(self, h: int, w: int):
+        import grilly as g
+
+        if (h, w) not in self._bases:
+            per_pixel = _np.array([2.0 / (w - 1.0), 2.0 / (h - 1.0)], _np.float32)
+            self._bases = {(h, w): (g.from_numpy(_np.linspace(-1.0, 1.0, w, dtype=_np.float32)),
+                                    g.from_numpy(_np.linspace(-1.0, 1.0, h, dtype=_np.float32)),
+                                    float(per_pixel[0]), float(per_pixel[1]))}
+        return self._bases[(h, w)]
+
+    def _fused(self, pa, pb, t: float, scale: float, out_h: int, out_w: int):
+        import math
+
+        from grilly import Tensor, _C
+        from grilly.nn import functional as F
+
+        (img0, f0), (img1, f1) = pa, pb
+        n, _, h, w = img0.shape
+        base_x, base_y, ppx, ppy = self._base(h, w)
+        src = _C.RifeSources(img0._t, img1._t, f0._t, f1._t, base_x._t, base_y._t, ppx, ppy)
+        net, state = self.net, None
+        for block, s in zip((net.block0, net.block1, net.block2, net.block3, net.block4), net.SCALES):
+            s = s / scale
+            hs, ws = math.floor(h * (1.0 / s)), math.floor(w * (1.0 / s))
+            x = Tensor._wrap(_C.video_rife_assemble(src, state, hs, ws, s, t))
+            for layer in block.conv0:
+                x = self._conv(x, layer[0])
+            for res in block.convblock:
+                x = self._conv(x, res.conv, beta=res.beta, residual=x)
+            last = block.lastconv[0]
+            raw = F.conv_transpose2d(x, last.weight, last.bias, 2, 1)
+            state = _C.video_rife_update(raw._t, state, h, w, s)
+        return Tensor._wrap(_C.video_rife_blend(src, state, out_h, out_w))
 
 
 def _pad(x, ph: int, pw: int):
@@ -204,10 +299,11 @@ def _pad(x, ph: int, pw: int):
     return x
 
 
-def load(weights=None, *, scale: float = 1.0) -> Rife:
+def load(weights=None, *, scale: float = 1.0, fused: bool = True) -> Rife:
     """Load RIFE v4.26 from a safetensors file (default:
-    :func:`default_weights`). ``scale`` is the default flow scale of the
-    returned model."""
+    :func:`default_weights`). ``scale`` is the model's default flow scale:
+    0.5 estimates the flow at half resolution, which is faster and the
+    usual choice from 1080p up. ``fused`` is :class:`Rife`'s."""
     import grilly as g
     from grilly.infer.safetensors import load_file
 
@@ -222,4 +318,4 @@ def load(weights=None, *, scale: float = 1.0) -> Rife:
     net.eval()
     for p in net.parameters():
         p.requires_grad_(False)
-    return Rife(net, scale=scale)
+    return Rife(net, scale=scale, fused=fused)

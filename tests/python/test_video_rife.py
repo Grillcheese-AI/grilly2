@@ -12,6 +12,12 @@ The tests allow **1e-4**. That is 1/40 of one 8-bit code, so a pass means
 the two frameworks would write the same video file; a wrong layer, weight
 name or resize rule shows up at 1e-2 or more.
 
+**The fused path against the plain network: bit-exact, case (a).**
+``Rife(fused=True)`` runs the same network through kernels that fold its
+elementwise work into fewer passes (``conv2d_fused`` and the three
+g2-rife-* kernels). They repeat the plain network's arithmetic step for
+step, so the frame must be the same bits: ``to_bits``, no tolerance.
+
 The released weights are not in the repository. Tests that need them skip
 unless the converted file is where ``rife.default_weights()`` looks
 (``tools/convert_rife.py`` puts it there).
@@ -86,6 +92,72 @@ def test_network_matches_torch_with_random_weights(scale, size, t):
     assert worst <= TOL
 
 
+def _random_net(seed=0):
+    """The network over grilly with torch's initialisation, shrunk so the
+    random flows stay within the frame."""
+    torch.manual_seed(seed)
+    ref = rife.define(torch)()
+    with torch.no_grad():
+        for name, p in ref.named_parameters():
+            if not name.endswith("beta"):
+                p.mul_(0.3)
+            else:
+                p.uniform_(0.5, 1.5)        # the checkpoint's betas are not all one
+    return _both(ref.state_dict())[0]
+
+
+@pytest.mark.parametrize("size,scale,t,batch", [
+    ((64, 128), 1.0, 0.5, None),
+    ((128, 128), 0.5, 0.3, None),
+    ((100, 150), 1.0, 0.5, None),       # padded to 128 x 192
+    ((72, 200), 0.5, 0.75, 2),          # padded, and a batch
+    ((256, 256), 0.25, 0.5, None),
+])
+def test_fused_path_gives_the_plain_networks_bits(size, scale, t, batch):
+    net = _random_net()
+    fast, plain = rife.Rife(net, fused=True), rife.Rife(net, fused=False)
+    rng = np.random.default_rng(3)
+    shape = (3, *size) if batch is None else (batch, 3, *size)
+    a, b = grilly.from_numpy(rng.random(shape, dtype=np.float32)), grilly.from_numpy(rng.random(shape, dtype=np.float32))
+    y, r = fast(a, b, t, scale=scale).numpy(), plain(a, b, t, scale=scale).numpy()
+    assert y.shape == r.shape == shape
+    assert np.abs(r - (a.numpy() + b.numpy()) / 2).max() > 1e-2, "the network must do something"
+    assert np.array_equal(y.view(np.uint32), r.view(np.uint32))
+
+
+def test_each_frame_of_a_stream_is_prepared_once():
+    model = rife.Rife(_random_net())
+    encoded = []
+    encode = model._encode
+    model._encode = lambda x: (encoded.append(1), encode(x))[1]
+    rng = np.random.default_rng(4)
+    frames = [grilly.from_numpy(rng.random((3, 64, 64), dtype=np.float32)) for _ in range(4)]
+    outs = [model(a, b).numpy() for a, b in zip(frames, frames[1:])]
+    assert len(encoded) == 4                     # not 6: each frame once
+    model(frames[2], frames[3], 0.25)
+    assert len(encoded) == 4                     # another time between a known pair
+    # the cached features give the same frames as a model that has seen nothing
+    fresh = rife.Rife(model.net)
+    assert np.array_equal(outs[2], fresh(frames[2], frames[3]).numpy())
+    # a frame changed in place is prepared again
+    with grilly.no_grad():
+        frames[3].mul_(0.5)
+    changed = model(frames[2], frames[3]).numpy()
+    assert len(encoded) == 5
+    assert np.array_equal(changed, rife.Rife(model.net)(frames[2], frames[3]).numpy())
+    assert not np.array_equal(changed, outs[2])
+
+
+def test_scale_must_be_one_the_network_is_exact_for():
+    net = rife.define(grilly)()
+    with pytest.raises(ValueError, match="scale must be one of"):
+        rife.Rife(net, scale=0.75)
+    with pytest.raises(ValueError, match="scale must be one of"):
+        rife.Rife(net)(grilly.zeros(3, 64, 64), grilly.zeros(3, 64, 64), scale=3.0)
+    with pytest.raises(ValueError, match="differ in shape"):
+        rife.Rife(net)(grilly.zeros(3, 64, 64), grilly.zeros(3, 64, 128))
+
+
 def test_state_dict_names_are_the_checkpoints():
     names = set(rife.define(grilly)().state_dict())
     assert {"encode.cnn0.weight", "encode.cnn3.bias", "block0.conv0.0.0.weight", "block0.conv0.1.0.bias",
@@ -104,7 +176,7 @@ def test_frame_size_must_fit_the_scale():
 
 def test_wrapper_pads_and_crops_any_size():
     net = rife.define(grilly)()
-    model = rife.Rife(net)
+    model = rife.Rife(net, fused=False)
     a, b, _ = _pair(72, 100)
     out = model(grilly.from_numpy(a), grilly.from_numpy(b))
     assert tuple(out.shape) == (3, 72, 100)
@@ -116,8 +188,6 @@ def test_wrapper_pads_and_crops_any_size():
     assert np.array_equal(out.numpy(), by_hand)
     batch = model(grilly.from_numpy(np.stack([a, a])), grilly.from_numpy(np.stack([b, b])), 0.25)
     assert tuple(batch.shape) == (2, 3, 72, 100)
-    with pytest.raises(ValueError, match="differ in shape"):
-        model(grilly.from_numpy(a), grilly.from_numpy(a[:, :64]))
 
 
 def test_load_reports_missing_weights(tmp_path):
@@ -144,6 +214,9 @@ def test_released_weights_match_torch_and_find_the_middle_frame(scale, size):
     assert worst <= TOL
     # the frame moved by (6, 4); the generated one must be the half-moved frame
     assert psnr(y, middle) > 35 and psnr((a + b) / 2, middle) < 25
+    # and the fused path, as loaded by default, is that same frame
+    fused = rife.Rife(ours)(grilly.from_numpy(a), grilly.from_numpy(b), 0.5, scale=scale).numpy()
+    assert np.array_equal(fused.view(np.uint32), y.view(np.uint32))
 
 
 @needs_weights
