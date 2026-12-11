@@ -19,6 +19,8 @@
 
 use grilly_core::{Arg, DType, Error, Kernel, Result, Tensor};
 
+pub mod framegen;
+
 /// Bindings: luma words, chroma words, out. Push: see g2-yuv420-to-rgb.
 const TO_RGB: Kernel = Kernel {
     shader: "g2-yuv420-to-rgb",

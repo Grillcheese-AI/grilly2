@@ -74,7 +74,41 @@ fn rgb_to_yuv420(
         .map_err(err)
 }
 
+/// The block vector field and per-block cost between two (3, H, W) frames.
+#[pyfunction]
+fn video_motion(
+    py: Python<'_>,
+    a: &PyTensor,
+    b: &PyTensor,
+    block: usize,
+    radius: u32,
+) -> PyResult<(PyTensor, PyTensor)> {
+    py.detach(|| grilly_video::framegen::motion(&a.inner, &b.inner, block, radius))
+        .map(|(v, c)| (wrap(v), wrap(c)))
+        .map_err(err)
+}
+
+/// The frame at time t between two frames, along a motion field.
+#[pyfunction]
+fn video_interpolate(
+    py: Python<'_>,
+    a: &PyTensor,
+    b: &PyTensor,
+    vectors: &PyTensor,
+    t: f32,
+    block: usize,
+    occlusion: f32,
+) -> PyResult<PyTensor> {
+    py.detach(|| {
+        grilly_video::framegen::interpolate(&a.inner, &b.inner, &vectors.inner, t, block, occlusion)
+    })
+    .map(wrap)
+    .map_err(err)
+}
+
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(video_motion, m)?)?;
+    m.add_function(wrap_pyfunction!(video_interpolate, m)?)?;
     m.add_function(wrap_pyfunction!(yuv420_to_rgb, m)?)?;
     m.add_function(wrap_pyfunction!(rgb_to_yuv420, m)?)?;
     Ok(())

@@ -41,6 +41,7 @@ __all__ = [
     "yuv420_to_rgb", "nv12_to_rgb", "p010_to_rgb",
     "rgb_to_yuv420", "rgb_to_nv12", "rgb_to_p010",
     "FrameRing", "decode", "encode",
+    "motion", "interpolate", "FrameGenerator", "generate",
 ]
 
 _SAMPLE = {"nv12": _np.uint8, "p010": _np.uint16}
@@ -225,3 +226,94 @@ def encode(frames, path, *, fps: int = 30, codec: str = "libx264", matrix: str =
             for packet in out.encode():
                 container.mux(packet)
     return count
+
+
+# -- frame generation -------------------------------------------------------
+
+
+def _frame(t, what: str) -> Tensor:
+    t = _require_tensor(what, t)
+    if t.dim() != 3 or t.shape[0] != 3:
+        raise ValueError(f"{what}: expected a (3, H, W) frame, got shape {tuple(t.shape)}")
+    return (t if t.dtype == _g.float32 else t.float()).detach().contiguous()
+
+
+def motion(a: Tensor, b: Tensor, *, block: int = 16, radius: int = 24) -> tuple[Tensor, Tensor]:
+    """The motion between frames ``a`` and ``b``, by block matching.
+
+    Returns ``(vectors, cost)``. ``vectors`` is (H/block, W/block, 2)
+    int32 (x, y): each block's content sits at ``p - d`` in ``a`` and
+    ``p + d`` in ``b``, so the motion from ``a`` to ``b`` is ``2 d``.
+    ``cost`` is each block's mean absolute luma difference at that vector
+    (0 is a perfect match; a high cost means the block found nothing).
+    ``radius`` bounds the search, in half-resolution pixels: motion up to
+    about ``2 * radius`` pixels each way between the frames is found.
+    """
+    v, c = _C.video_motion(_frame(a, "a")._t, _frame(b, "b")._t, int(block), int(radius))
+    return Tensor._wrap(v), Tensor._wrap(c)
+
+
+def interpolate(a: Tensor, b: Tensor, t: float = 0.5, *, vectors: Tensor | None = None,
+                block: int = 16, radius: int = 24, occlusion: float = 0.3) -> Tensor:
+    """The frame at time ``t`` between ``a`` (0) and ``b`` (1).
+
+    Both frames are warped along the motion (from :func:`motion`, or
+    ``vectors`` if given) and blended. Where the warped frames disagree by
+    more than ``occlusion`` (summed over RGB), the pixel is hidden in one
+    of them and takes the frame nearer in time. Pass ``vectors`` to make
+    several frames between one pair (``t`` = 1/3, 2/3) with one search.
+    """
+    a, b = _frame(a, "a"), _frame(b, "b")
+    if vectors is None:
+        vectors, _ = motion(a, b, block=block, radius=radius)
+    return Tensor._wrap(_C.video_interpolate(a._t, b._t, _require_tensor("vectors", vectors)._t,
+                                             float(t), int(block), float(occlusion)))
+
+
+class FrameGenerator:
+    """Multiplies a stream's frame rate by ``factor``, one frame behind.
+
+        gen = FrameGenerator(2)                 # 30 fps in, 60 out
+        for frame in video.decode(path):
+            for out in gen.push(frame):         # nothing for the first frame
+                show(out)
+        for out in gen.flush():                 # the last frame
+            show(out)
+
+    Each pushed frame releases the previous one, followed by ``factor - 1``
+    frames generated between it and the new one. The motion search runs
+    once per pair. A frame of a different size starts over, as at a cut.
+    """
+
+    def __init__(self, factor: int = 2, *, block: int = 16, radius: int = 24, occlusion: float = 0.3):
+        if factor < 1:
+            raise ValueError(f"factor must be at least 1, got {factor}")
+        self.factor, self.block, self.radius, self.occlusion = factor, block, radius, occlusion
+        self._prev: Tensor | None = None
+
+    def push(self, frame: Tensor) -> list[Tensor]:
+        frame = _frame(frame, "frame")
+        prev, self._prev = self._prev, frame
+        if prev is None:
+            return []
+        if tuple(prev.shape) != tuple(frame.shape):
+            return [prev]
+        out = [prev]
+        if self.factor > 1:
+            vectors, _ = motion(prev, frame, block=self.block, radius=self.radius)
+            for k in range(1, self.factor):
+                out.append(interpolate(prev, frame, k / self.factor, vectors=vectors,
+                                       block=self.block, occlusion=self.occlusion))
+        return out
+
+    def flush(self) -> list[Tensor]:
+        prev, self._prev = self._prev, None
+        return [] if prev is None else [prev]
+
+
+def generate(frames, factor: int = 2, **kwargs):
+    """Yield ``frames`` at ``factor`` times the rate (see :class:`FrameGenerator`)."""
+    gen = FrameGenerator(factor, **kwargs)
+    for frame in frames:
+        yield from gen.push(frame)
+    yield from gen.flush()
