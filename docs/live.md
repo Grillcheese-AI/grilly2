@@ -60,6 +60,16 @@ typical gap would be a rate the source never had. Output frames are then
 spaced evenly at that interval divided by the factor, one behind the
 other, however long each took to compute.
 
+Even spacing needs some lead, since a pair that arrives soon after the
+last one waits for its turn. But lead that no pair uses is only delay,
+and an estimate a little high, or a burst of frames, leaves some that
+nothing else removes. So the schedule keeps the smallest lead any pair
+had in the last half second; while that is above zero, outputs come up
+to a tenth of a spacing early until it is gone. On a 30 fps player at
+1080p this took the first output of a pair from a median 46 ms after it
+was ready to 17 ms with RIFE, and from 83 ms to 20 ms with block
+matching, with no frame shown late.
+
 - A gap of more than a quarter second, or several times the usual one,
   is a pause or a seek: nothing is generated across it.
 - A source already changing as fast as the display can show twice over
@@ -144,9 +154,11 @@ ms.
   above; `grilly-live` notices and leaves the window alone, so it plays
   normally at its own rate.
 - **Picture runs behind sound.** A frame can only be generated once the
-  next one has arrived, so the picture is one source frame plus the
-  generation time behind: about 40 to 55 ms at 30 fps. The sound is not
-  delayed to match.
+  next one has arrived, so the picture is about one source frame plus the
+  generation time behind. Measured on a 30 fps player at 1080p, from the
+  time a frame would have been on screen to the time it is shown: about
+  50 ms with RIFE at `--scale 1`, 32 ms with block matching. The sound is
+  not delayed to match.
 - **The whole window is interpolated**, interface included. Static parts
   are untouched, but a scrolling page or an animated control gets
   in-between frames like the video does.
@@ -179,8 +191,11 @@ second, and the summary at the end, give the source's rate, the rate
 shown, and how many frames were late or dropped.
 
 Setting `GRILLY_LIVE_TRACE=1` prints, for every captured frame, the time
-since the last one and how long the read-back, the generation and the
-hand-over took.
+since the last one; how long the read-back, the generation and the
+hand-over took; how many frames were waiting to be shown; when the frame
+was read relative to its capture timestamp (negative: the timestamp is
+when the frame is composed for the display, a refresh or so ahead); and
+how long after it was ready the pair's first output is due.
 
 The Windows side has no automated test: CI has no desktop to capture.
 The pacing, the overload rule and the generator pipeline are plain Rust

@@ -5,7 +5,8 @@
 //! rate is, so it is estimated: [`Pacer`] smooths the intervals between
 //! arrivals and decides, frame by frame, whether to generate between the
 //! last two. [`Schedule`] then spaces the outputs evenly, one behind the
-//! other, however long each took to compute.
+//! other, however long each took to compute, with no more delay than the
+//! unevenness of the arrivals needs.
 //!
 //! All times are seconds on one monotonic clock. Nothing here touches the
 //! system, so it is tested with plain numbers.
@@ -107,16 +108,36 @@ impl Pacer {
     }
 }
 
-/// Spaces output frames evenly.
+/// Pairs looked back over for slack: about half a second, longer than the
+/// cycle of the usual cadences (2, 2, 2, 4 ticks is four pairs).
+const SLACK_WINDOW: usize = 16;
+/// While the schedule has slack, an output may come this share of the
+/// spacing early: slack drains within a fraction of a second, and no two
+/// outputs come visibly closer together than the rest.
+const CATCH_UP: f64 = 0.1;
+
+/// Spaces output frames evenly, as early as the arrivals allow.
 ///
 /// The outputs of one source pair (the generated frames, then the newer
 /// source frame) are due `interval / factor` apart. The first is due as
 /// soon as it is ready, but never less than one spacing after the last
 /// frame already scheduled, so a pair that computed quickly does not
 /// crowd the one before it.
+///
+/// Even spacing needs some lead: after frames arrive close together, the
+/// next pair is ready before its turn and waits for it. But lead the
+/// arrivals never use is only latency, and once it is there nothing above
+/// removes it: on a 30 fps player it was measured at 46 ms beyond what was
+/// needed, and growing with a faster generator. So the schedule also keeps
+/// the least lead any recent pair had. If that is above zero, no pair in
+/// the last half second needed it, and outputs come up to [`CATCH_UP`] of
+/// a spacing early until it is gone.
 #[derive(Debug, Default)]
 pub struct Schedule {
     last_due: Option<f64>,
+    /// How long before its turn each recent pair was ready, less what the
+    /// schedule has caught up since.
+    leads: VecDeque<f64>,
 }
 
 impl Schedule {
@@ -127,6 +148,7 @@ impl Schedule {
     /// Forget what was scheduled (after a break).
     pub fn reset(&mut self) {
         self.last_due = None;
+        self.leads.clear();
     }
 
     /// Due times for `count` frames that became ready at `ready`, spaced
@@ -134,8 +156,23 @@ impl Schedule {
     pub fn place(&mut self, ready: f64, spacing: f64, count: usize) -> Vec<f64> {
         let mut due = match self.last_due {
             // more than a few spacings late: the old rhythm is gone, restart it
-            Some(last) if ready - last <= 4.0 * spacing => ready.max(last + spacing),
-            _ => ready,
+            Some(last) if ready - last <= 4.0 * spacing => {
+                let turn = last + spacing;
+                self.leads.push_back((turn - ready).max(0.0));
+                if self.leads.len() > SLACK_WINDOW {
+                    self.leads.pop_front();
+                }
+                // what no recent pair needed; every lead shrinks by what is caught up
+                let slack = self.leads.iter().copied().fold(f64::INFINITY, f64::min);
+                let early = slack.min(CATCH_UP * spacing);
+                self.leads.iter_mut().for_each(|lead| *lead -= early);
+                (turn - early).max(ready)
+            }
+            _ => {
+                self.leads.clear();
+                self.leads.push_back(0.0);
+                ready
+            }
         };
         let mut out = Vec::with_capacity(count);
         for _ in 0..count {
@@ -445,6 +482,39 @@ mod tests {
         }
         // and it does not drift later than the jitter makes necessary
         assert!(all.last().unwrap() - (4.0 / 30.0 + spacing) < 0.008);
+    }
+
+    /// The case grilly-live was measured in: a 30 fps player on a 75 Hz
+    /// display delivers frames 2, 2, 2, 4 ticks apart, each pair is ready
+    /// 27 ms after its frame arrives, and the frame-time estimate runs 5%
+    /// high for a second (as it does after a few skipped frames). Before
+    /// the schedule could catch up, the excess stayed: the first output of
+    /// a pair was due a median 46 ms after it was ready, 83 ms with a
+    /// faster generator, and nothing but a run of long gaps brought it back.
+    #[test]
+    fn slack_no_pair_needs_drains_away() {
+        let mut s = Schedule::new();
+        let arrivals = ticks(&[2, 2, 2, 4], 75.0, 120);
+        let (mut leads, mut dues) = (Vec::new(), Vec::new());
+        for (i, &t) in arrivals.iter().enumerate() {
+            let interval = if i < 30 { 0.035 } else { 1.0 / 30.0 };
+            let ready = t + 0.027;
+            let due = s.place(ready, interval / 2.0, 2);
+            assert!(due[0] >= ready, "pair {i} due before it was ready");
+            leads.push(due[0] - ready);
+            dues.extend(due);
+        }
+        // the lead left is what the cadence needs: zero after each long gap,
+        // and three short gaps' worth (3 x 6.7 ms) before it
+        let tail = &leads[leads.len() - 16..];
+        let least = tail.iter().copied().fold(f64::INFINITY, f64::min);
+        let most = tail.iter().copied().fold(0.0, f64::max);
+        assert!(least < 0.001, "slack left over: {tail:?}");
+        assert!(most < 0.021, "lead larger than the cadence needs: {tail:?}");
+        // and catching up never brings two outputs much closer than the spacing
+        for pair in dues.windows(2) {
+            assert!(pair[1] - pair[0] >= (1.0 - CATCH_UP) / 60.0 - 1e-12);
+        }
     }
 
     #[test]

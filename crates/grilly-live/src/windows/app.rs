@@ -272,7 +272,7 @@ fn work(
     let mut load = Load::new();
     // GRILLY_LIVE_TRACE=1 prints every captured frame's work time
     let trace = std::env::var_os("GRILLY_LIVE_TRACE").is_some();
-    let (mut traced, mut generated_at) = (0.0f64, 0.0f64);
+    let (mut traced, mut generated_at, mut lead) = (0.0f64, 0.0f64, 0.0f64);
     let mut resting: Option<((u32, u32), f64)> = None;
     let (mut blank, mut told_blank) = (Blank::new(), false);
 
@@ -453,7 +453,9 @@ fn work(
                     shared
                         .dropped
                         .fetch_add((made - shown) as u64, Ordering::Relaxed);
-                    let mut due = schedule.place(ready, spacing, shown + 1).into_iter();
+                    let dues = schedule.place(ready, spacing, shown + 1);
+                    lead = dues[0] - ready;
+                    let mut due = dues.into_iter();
                     for picture in between {
                         send(gen, due.next().expect("one each"), picture, size, true);
                         shared.generated.fetch_add(1, Ordering::Relaxed);
@@ -498,13 +500,17 @@ fn work(
             if trace {
                 eprintln!(
                     "frame {:4}: {:5.1} ms after the last; capture copy {:4.1} ms, generate {:5.1} ms, \
-                     hand-over {:4.1} ms; frame time {:5.1} ms",
+                     hand-over {:4.1} ms; frame time {:5.1} ms; {} queued to show; read {:+5.1} ms from \
+                     its timestamp; first output due {:4.1} ms after ready",
                     shared.captured.load(Ordering::Relaxed),
                     (time - traced) * 1e3,
                     (read - started) * 1e3,
                     (generated_at - read).max(0.0) * 1e3,
                     (now() - generated_at.max(read)) * 1e3,
-                    budget.unwrap_or(0.0) * 1e3
+                    budget.unwrap_or(0.0) * 1e3,
+                    shared.pending.load(Ordering::Relaxed),
+                    (started - time) * 1e3,
+                    lead * 1e3
                 );
                 traced = time;
             }
