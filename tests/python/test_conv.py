@@ -225,6 +225,79 @@ def test_tiled_transposed_kernel_matches_direct_bit_for_bit(case):
     assert np.array_equal(direct.view(np.uint32), auto.view(np.uint32))
 
 
+# (N, C, H, W), K, bias: 3x3, stride 1, padding 1, the patch kernel's shape
+PATCH_CASES = [
+    ((1, 28, 37, 66), 16, True),         # 28 channels in, odd sizes
+    ((1, 32, 20, 40), 32, True),
+    ((2, 20, 9, 13), 48, True),          # C not a multiple of 8, K not of 32, ragged tiles
+    ((1, 64, 17, 30), 64, False),
+    ((1, 8, 33, 70), 24, True),
+    ((1, 192, 9, 15), 192, True),        # RIFE's coarsest block
+    ((3, 5, 4, 3), 7, True),             # smaller than one tile every way
+]
+
+
+@pytest.mark.parametrize("case", PATCH_CASES, ids=lambda c: f"{c[0]}-k{c[1]}")
+def test_patch_kernel_matches_direct_bit_for_bit(case):
+    from grilly import _C
+
+    xs, k, has_bias = case
+    rng = np.random.default_rng(abs(hash(str(case))) % 2**32)
+    x = _g(rng.standard_normal(xs))
+    w = _g(rng.standard_normal((k, xs[1], 3, 3)))
+    b = _g(rng.standard_normal(k))._t if has_bias else None
+    args = (x._t, w._t, b, [1, 1], [1, 1], [1, 1], 1)
+    direct = grilly.Tensor._wrap(_C.conv2d(*args, "direct")).numpy()
+    patch = grilly.Tensor._wrap(_C.conv2d(*args, "patch")).numpy()
+    assert np.array_equal(direct.view(np.uint32), patch.view(np.uint32))
+    with pytest.raises(Exception, match="patch kernel"):
+        _C.conv2d(x._t, w._t, b, [2, 2], [1, 1], [1, 1], 1, "patch")
+
+
+# (N, Cin, H, W), Cout, bias: 4x4, stride 2, padding 1, the transposed patch kernel's shape
+TRANSPOSE_PATCH_CASES = [
+    ((1, 32, 9, 20), 52, True),          # RIFE's last layer, ragged channel tile
+    ((2, 12, 5, 7), 20, False),          # K not a multiple of 8, ragged tiles
+    ((1, 64, 17, 30), 52, True),
+    ((1, 16, 8, 16), 4, True),           # the encoder's: 4 written channels
+    ((1, 3, 2, 3), 33, True),            # smaller than one tile every way
+]
+
+
+@pytest.mark.parametrize("case", TRANSPOSE_PATCH_CASES, ids=lambda c: f"{c[0]}-o{c[1]}")
+def test_transposed_patch_kernel_matches_direct_bit_for_bit(case):
+    from grilly import _C
+
+    xs, cout, has_bias = case
+    rng = np.random.default_rng(abs(hash(str(case))) % 2**32)
+    x = _g(rng.standard_normal(xs))
+    w = _g(rng.standard_normal((xs[1], cout, 4, 4)))
+    b = _g(rng.standard_normal(cout))._t if has_bias else None
+    args = (x._t, w._t, b, [2, 2], [1, 1], [0, 0], 1, [1, 1])
+    direct = grilly.Tensor._wrap(_C.conv_transpose2d(*args, "direct")).numpy()
+    for algo in ("patch", "tiled", "auto"):
+        got = grilly.Tensor._wrap(_C.conv_transpose2d(*args, algo)).numpy()
+        assert np.array_equal(direct.view(np.uint32), got.view(np.uint32)), algo
+    with pytest.raises(Exception, match="patch kernel"):
+        _C.conv_transpose2d(x._t, w._t, b, [2, 2], [1, 1], [1, 1], 1, [1, 1], "patch")
+
+
+def test_patch_kernel_epilogue_equals_the_separate_ops():
+    # large enough for the automatic choice to take the patch kernel
+    from grilly import _C
+
+    rng = np.random.default_rng(12)
+    x = _g(rng.standard_normal((1, 32, 80, 256)))
+    w = _g(rng.standard_normal((32, 32, 3, 3)) * 0.1)
+    b, beta = _g(rng.standard_normal(32)), _g(rng.standard_normal((1, 32, 1, 1)))
+    with grilly.no_grad():
+        fused = grilly.Tensor._wrap(_C.conv2d_fused(
+            x._t, w._t, b._t, [1, 1], [1, 1], [1, 1], 1, beta._t, x._t, 0.2)).numpy()
+        plain = grilly.Tensor._wrap(_C.conv2d(x._t, w._t, b._t, [1, 1], [1, 1], [1, 1], 1, "direct"))
+        want = F.leaky_relu(plain * beta + x, 0.2).numpy()
+    assert np.array_equal(fused.view(np.uint32), want.view(np.uint32))
+
+
 def test_tiled_transposed_kernel_needs_dilation_one():
     from grilly import _C
 

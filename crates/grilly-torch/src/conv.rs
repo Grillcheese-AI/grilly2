@@ -159,6 +159,11 @@ pub enum Algo {
     /// An implicit GEMM in shared-memory tiles (g2-conv2d-tiled*,
     /// g2-conv2d-dgrad-tiled*).
     Tiled,
+    /// An input patch in shared memory, for the shapes a video network
+    /// uses most: 3x3 convolutions at stride 1, padding 1 (g2-conv2d-3x3),
+    /// and 4x4 transposed convolutions at stride 2, padding 1
+    /// (g2-conv-transpose-4x4s2).
+    Patch,
 }
 
 /// What a convolution's forward kernel applies after the sum, in this
@@ -196,6 +201,15 @@ const NARROW_PIXELS: usize = 64;
 /// Below this many workgroups a layer takes narrow tiles: the GPU has 40
 /// compute units, and each wants a few workgroups to hide its waits.
 const MIN_WIDE_GROUPS: usize = 160;
+/// 3x3 layers with fewer output pixels than this stay on the tiled kernel:
+/// there the patch kernel's workgroups are too few to fill the GPU
+/// (measured: 192 channels on 30x17, 0.22 ms against 0.19; 128 channels on
+/// 60x34 is already faster with patches, 0.15 against 0.19).
+const MIN_PATCH_PIXELS: usize = 1024;
+/// Nor with fewer output channels than this, which would leave most of a
+/// 32-channel tile empty (16 is still faster: 0.59 against 0.79 ms on
+/// 960x544).
+const MIN_PATCH_CHANNELS: usize = 16;
 
 const TILES: [Tile; 3] = [
     Tile {
@@ -264,6 +278,9 @@ fn tiling(
 fn choose(algo: Algo, fits: bool, pays: bool, what: &str) -> Result<bool> {
     match algo {
         Algo::Direct => Ok(false),
+        Algo::Patch => Err(Error::Invalid(format!(
+            "{what}: no patch kernel for this shape"
+        ))),
         Algo::Auto => Ok(fits && pays),
         Algo::Tiled if fits => Ok(true),
         Algo::Tiled => Err(Error::Invalid(format!(
@@ -296,6 +313,48 @@ fn forward_raw(
         | (epilogue.negative_slope.is_some() as u32) << 3;
     let mut push = g.push(flags)?;
     push.push(epilogue.negative_slope.unwrap_or(0.0).to_bits());
+
+    // 3x3, stride 1, padding 1: an input patch in shared memory. (A stride-2
+    // version was measured slower than the tiled kernel on every layer of
+    // RIFE it applied to, and is not kept.)
+    let patch_fits = g.kh == 3
+        && g.kw == 3
+        && g.stride == [1, 1]
+        && g.padding == [1, 1]
+        && g.dilation == [1, 1]
+        && g.groups == 1;
+    let patch_groups = [g.ow.div_ceil(32), g.oh.div_ceil(8), g.n * g.k.div_ceil(32)];
+    let patch_launchable = patch_groups.iter().all(|&n| n > 0 && n <= MAX_GROUPS);
+    let use_patch = match algo {
+        Algo::Patch if patch_fits && patch_launchable => true,
+        Algo::Patch => {
+            return Err(Error::Invalid(
+                "conv2d: the patch kernel is for 3x3 convolutions at stride 1, padding 1, \
+                 no dilation and no groups"
+                    .into(),
+            ))
+        }
+        // where there are enough pixels to fill the GPU and channels to fill a tile
+        Algo::Auto => {
+            patch_fits
+                && patch_launchable
+                && g.k >= MIN_PATCH_CHANNELS
+                && g.n * g.oh * g.ow >= MIN_PATCH_PIXELS
+        }
+        _ => false,
+    };
+    if use_patch {
+        if out.numel() > 0 {
+            let local = kernels::CONV2D_3X3.local_size;
+            let threads = [
+                patch_groups[0] as u32 * local[0],
+                patch_groups[1] as u32 * local[1],
+                patch_groups[2] as u32 * local[2],
+            ];
+            kernels::CONV2D_3X3.launch(x.device(), &args, threads, &push)?;
+        }
+        return Ok(out);
+    }
 
     let (pixels, kg) = (g.n * g.oh * g.ow, g.k / g.groups);
     let terms = g.c / g.groups * g.kh * g.kw;
@@ -340,6 +399,46 @@ fn dgrad_raw(
         Arg::Tensor(&dx),
     ];
     let push = g.push(bias.is_some() as u32)?;
+
+    // 4x4, stride 2, padding 1, no output padding: an input patch in shared memory
+    let patch_fits = g.kh == 4
+        && g.kw == 4
+        && g.stride == [2, 2]
+        && g.padding == [1, 1]
+        && g.dilation == [1, 1]
+        && g.groups == 1
+        && g.h == 2 * g.oh
+        && g.w == 2 * g.ow;
+    let patch_groups = [g.w.div_ceil(32), g.h.div_ceil(8), g.n * g.c.div_ceil(32)];
+    let patch_launchable = patch_groups.iter().all(|&n| n > 0 && n <= MAX_GROUPS);
+    let use_patch =
+        match algo {
+            Algo::Patch if patch_fits && patch_launchable => true,
+            Algo::Patch => return Err(Error::Invalid(
+                "conv_transpose2d: the patch kernel is for 4x4 kernels at stride 2, padding 1, \
+                 no output padding, dilation or groups"
+                    .into(),
+            )),
+            Algo::Auto => {
+                patch_fits
+                    && patch_launchable
+                    && g.c >= MIN_PATCH_CHANNELS
+                    && g.n * g.h * g.w >= MIN_PATCH_PIXELS
+            }
+            _ => false,
+        };
+    if use_patch {
+        if dx.numel() > 0 {
+            let local = kernels::CONV_TRANSPOSE_4X4S2.local_size;
+            let threads = [
+                patch_groups[0] as u32 * local[0],
+                patch_groups[1] as u32 * local[1],
+                patch_groups[2] as u32 * local[2],
+            ];
+            kernels::CONV_TRANSPOSE_4X4S2.launch(gy.device(), &args, threads, &push)?;
+        }
+        return Ok(dx);
+    }
 
     // one launch per stride class; the largest class decides whether a
     // launch fits, and a class's share of the taps whether tiling pays

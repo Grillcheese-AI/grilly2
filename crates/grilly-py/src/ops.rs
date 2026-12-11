@@ -148,6 +148,7 @@ fn conv_algo(algo: &str) -> PyResult<conv::Algo> {
         "auto" => Ok(conv::Algo::Auto),
         "direct" => Ok(conv::Algo::Direct),
         "tiled" => Ok(conv::Algo::Tiled),
+        "patch" => Ok(conv::Algo::Patch),
         other => Err(PyValueError::new_err(format!(
             "algo must be 'auto', 'direct' or 'tiled', got {other:?}"
         ))),

@@ -111,6 +111,29 @@ pub const CONV2D_TILED_K16: Kernel = conv2d_tiled("g2-conv2d-tiled-k16", 16);
 /// [`CONV2D_TILED`] in tiles 64 pixels by 64 channels: twice the
 /// workgroups, for layers too small to fill the GPU with 128-pixel tiles.
 pub const CONV2D_TILED_K64N: Kernel = conv2d_tiled("g2-conv2d-tiled-k64n", 64);
+/// [`CONV2D`] for 3x3 kernels at stride 1, padding 1 (g2-conv2d-3x3.glsl):
+/// an input patch in shared memory, read by all nine taps. The same
+/// bindings, push block and result. Workgroups: x = 32-column tiles,
+/// y = 8-row tiles, z = images * 32-channel tiles.
+pub const CONV2D_3X3: Kernel = Kernel {
+    shader: "g2-conv2d-3x3",
+    bindings: 6,
+    push_words: 18,
+    local_size: [8, 8, 4],
+};
+
+/// [`CONV2D_DGRAD`] for a 4x4 kernel at stride 2, padding 1, no output
+/// padding (g2-conv-transpose-4x4s2.glsl): the input patch in shared
+/// memory. The same bindings, push block and result. Workgroups: x =
+/// 32-column tiles, y = 8-row tiles, z = images * 32-channel tiles of the
+/// written size.
+pub const CONV_TRANSPOSE_4X4S2: Kernel = Kernel {
+    shader: "g2-conv-transpose-4x4s2",
+    bindings: 4,
+    push_words: 17,
+    local_size: [8, 8, 4],
+};
+
 /// [`CONV2D_TILED_K64N`] for 32-channel tiles.
 pub const CONV2D_TILED_K32N: Kernel = conv2d_tiled("g2-conv2d-tiled-k32n", 32);
 
@@ -187,6 +210,8 @@ pub const ALL: &[Kernel] = &[
     CONV2D_TILED_K16,
     CONV2D_TILED_K64N,
     CONV2D_TILED_K32N,
+    CONV2D_3X3,
+    CONV_TRANSPOSE_4X4S2,
     CONV2D_DGRAD,
     CONV2D_DGRAD_TILED,
     CONV2D_DGRAD_TILED_K32,
