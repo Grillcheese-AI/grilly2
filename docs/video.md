@@ -190,7 +190,8 @@ reads both.
 **`scale`** is the resolution the flow is estimated at, as a fraction of
 the frame: 1.0, 0.5 or 0.25 (also 2.0 and 4.0 for small frames). The
 warp and the blend are always at full resolution. 0.5 is the usual
-setting from 1080p up, and what real time at 1080p needs on this card.
+setting from 1080p up; on this card 1.0 also keeps up with 1080p at 30
+fps, with little to spare.
 
 **How it runs.** `rife.define` is the network written once against the
 torch API. That one source builds over grilly, where it runs, and over
@@ -218,16 +219,16 @@ On the RX 6750 XT, per generated frame, frames arriving as a stream:
 | | flow at 1/2 scale | flow at full scale |
 |---|---:|---:|
 | 1920×1080, as written | 85 ms | 146 ms |
-| 1920×1080, fused | 21.1 ms | 35.7 ms |
-| 1280×720, fused | 12.3 ms | 19.1 ms |
+| 1920×1080, fused | 17.6 ms | 27.0 ms |
+| 1280×720, fused | 11.3 ms | 14.9 ms |
 
 And through the player, decoding and conversion included, frames out per
 second from a 30 fps clip (60 is real time):
 
 | | RIFE, 1/2 scale | RIFE, full scale | motion compensation |
 |---|---:|---:|---:|
-| 1920×1080 | 72 | 47 | 164 |
-| 1280×720 | 129 | 82 | 313 |
+| 1920×1080 | 83 | 60 | 164 |
+| 1280×720 | 143 | 113 | 313 |
 
 **Tried and not adopted: half precision.** The usual advice for this
 card is a channel-packed FP16 convolution: four channels to an
@@ -251,7 +252,33 @@ weights from VRAM, where a tile fetches each once and shares it. It
 loses wherever the time is. It wins on the two smallest layers, where a
 tile's chunks run one after another with most of the GPU idle; a kernel
 of that shape for those layers is worth about a millisecond a frame.
-Whether 16-bit *tiles* would beat 32-bit ones is not measured.
+
+Half precision inside a tile was measured later, against the 3x3 patch
+kernel (`g2-conv2d-3x3`: an input patch in shared memory, read by all
+nine taps) that now runs RIFE's residual convolutions. The patch and the
+weights went to shared memory as float16, the multiply-adds became
+`f16vec4` FMAs over each chunk of 8 channels x 9 taps, and each chunk's
+sum was added to a float32 accumulator. Two float32 changes were timed
+beside it: the next chunk prefetched into registers during the current
+one, and two output rows per invocation, so each weight read feeds
+twice the multiply-adds. The eight residual convolutions of each block,
+1920x1088 at full scale, in ms:
+
+| block (channels at size) | float32 patch | half math | prefetch | two rows |
+|---|---:|---:|---:|---:|
+| 0 (192 at 30×17) | 1.60 | 1.57 | 1.58 | 1.60 |
+| 1 (128 at 60×34) | 1.35 | 1.14 | 1.18 | 2.10 |
+| 2 (96 at 120×68) | 1.99 | 2.43 | 2.58 | 2.51 |
+| 3 (64 at 240×136) | 2.96 | 3.97 | 4.14 | 3.31 |
+| 4 (32 at 480×272) | 2.74 | 3.90 | 4.25 | 3.03 |
+| whole frame | 24.9 | 27.0 | 27.8 | 26.7 |
+
+All three lose where the time is. The float32 kernel already runs the
+two large blocks at 6.5 to 7 TFLOPS, about half this card's float32
+peak, and each variant holds more registers per invocation, fewer
+workgroups fit on a compute unit, and the large layers slow down. Half
+math wins only on the small layers, where the GPU is under-filled
+anyway. None is kept.
 
 **Limits.**
 
