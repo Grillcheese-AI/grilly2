@@ -136,3 +136,48 @@ def test_1080p_timing_is_reported():
         video.interpolate(ga, gb).numpy()
         times.append(time.perf_counter() - start)
     print(f"1080p interpolated frame: {sorted(times)[2] * 1e3:.1f} ms (median of 5, incl. read-back)")
+
+
+# -- the player (python -m grilly.video) ------------------------------------
+#
+# Tolerance: bit-exact (case a, grilly against grilly). The player's
+# original frames must be exactly what the module's own conversions give
+# for the decoded planes; the generated ones are checked above.
+
+
+def _clip(tmp_path, n=6, fps=30):
+    pytest.importorskip("av")
+    rng = np.random.default_rng(7)
+    frames = [grilly.from_numpy(rng.random((3, 64, 96), dtype=np.float32)) for _ in range(n)]
+    path = tmp_path / "clip.mp4"
+    video.encode(frames, path, fps=fps)
+    return path
+
+
+def test_player_doubles_the_rate_and_passes_originals_through(tmp_path):
+    from fractions import Fraction
+    from grilly.video import player
+
+    path = _clip(tmp_path)
+    got = []
+    n = player.play(path, factor=2, sink=lambda d, w, h, r: got.append((d, w, h, r)))
+    assert n == len(got) == 2 * 6 - 1
+    assert {(w, h, r) for _, w, h, r in got} == {(96, 64, Fraction(60))}
+    assert all(len(d) == 96 * 64 * 3 // 2 for d, *_ in got)
+
+    sources = list(player._source(path, 0))
+    for k, (y, uv, *_rest) in enumerate(sources):
+        ey, euv = video.rgb_to_nv12(video.nv12_to_rgb(y, uv, matrix="bt601"), matrix="bt601")
+        assert got[2 * k][0] == ey.tobytes() + euv.tobytes(), f"original frame {k}"
+
+
+def test_player_writes_a_file(tmp_path):
+    av = pytest.importorskip("av")
+    from grilly.video import player
+
+    out = tmp_path / "out.mp4"
+    assert player.main([str(_clip(tmp_path)), "--factor", "3", "--out", str(out)]) == 0
+    with av.open(str(out)) as c:
+        s = c.streams.video[0]
+        assert s.average_rate == 90
+        assert sum(1 for _ in c.decode(s)) == 3 * 6 - 2

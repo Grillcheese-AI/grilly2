@@ -130,6 +130,22 @@ onto the wrong period. Scene cuts produce one bad in-between frame. A
 caller that knows about the cut can `push` a frame of a different size,
 or simply skip generation, at the cut.
 
+### Watching it
+
+```
+pip install grilly2[video]             # PyAV
+python -m grilly.video clip.mp4                    # 2x, in an ffplay window
+python -m grilly.video clip.mp4 --factor 4         # 4x
+python -m grilly.video clip.mp4 --out clip60.mp4   # write H.264 instead
+```
+
+Playing needs `ffplay` (part of FFmpeg) on `PATH`. Frames go NV12 → RGB →
+interpolated → NV12 on the GPU, and only the NV12 bytes (1.5 a pixel)
+come back to the host, then through a pipe to ffplay. There is no audio.
+On the RX 6750 XT, a 1080p30 clip produces 154 frames a second this way,
+decoding included: 2.5 times what 60 fps playback needs. `--radius`,
+`--block` and `--occlusion` set the same parameters as the API.
+
 ### Learned (next)
 
 A RIFE-style network predicts optical flow and a fusion mask, and handles
