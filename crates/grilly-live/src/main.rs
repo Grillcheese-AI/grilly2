@@ -28,7 +28,7 @@ fn main() {
             let per = |n: u64| n as f64 / s.seconds.max(1e-9);
             println!(
                 "{:?}: {} frames captured ({:.1} fps) at {}x{}, {} generated, {} shown ({:.1} fps), \
-                 {} late, {} dropped, {:.1} ms of work per captured frame, in {:.1} s",
+                 {} late, {} dropped, {:.1} ms of work per captured frame, in {:.1} s ({})",
                 s.title,
                 s.captured,
                 per(s.captured),
@@ -40,7 +40,12 @@ fn main() {
                 s.late,
                 s.dropped,
                 s.work_ms,
-                s.seconds
+                s.seconds,
+                if s.zero_copy {
+                    "frames in shared textures"
+                } else {
+                    "frames through system memory"
+                }
             );
         }
         Err(message) => {
@@ -81,6 +86,8 @@ OPTIONS
     --frames N             stop after N captured frames
     --no-overlay           capture and generate but show nothing (to measure)
     --always-show          keep the overlay up when the window is not in front
+    --via-memory           cross between Direct3D and the GPU through system
+                           memory even where textures can be shared
     --mark                 stamp a square on every frame shown: magenta on
                            generated frames, green on source frames
     --quiet                no statistics line each second
@@ -125,6 +132,7 @@ Ctrl+Alt+G, Ctrl+C, or closing the window stops it.";
             seconds: None,
             verbose: true,
             mark: false,
+            via_memory: false,
         };
         while let Some(flag) = args.next() {
             match flag.as_str() {
@@ -161,6 +169,7 @@ Ctrl+Alt+G, Ctrl+C, or closing the window stops it.";
                 "--no-overlay" => options.overlay = false,
                 "--always-show" => options.always_show = true,
                 "--mark" => options.mark = true,
+                "--via-memory" => options.via_memory = true,
                 "--quiet" => options.verbose = false,
                 other => return Err(format!("unknown argument {other:?}")),
             }

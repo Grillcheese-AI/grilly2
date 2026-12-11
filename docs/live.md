@@ -78,45 +78,46 @@ less than a pixel, is copied instead (`rife::Model::still`).
 
 Three threads do this: the main thread owns the overlay and follows the
 watched window; a worker captures and generates; a presenter shows each
-frame when it is due.
+frame when it is due. The summary at the end says whether frames
+crossed in shared textures or through system memory.
 
 ## What it costs
 
-Frames cross between Direct3D (capture and display) and Vulkan (grilly)
-through system memory in this version: one read-back and one upload per
-captured frame, one read-back per generated frame, one copy per frame
-shown. On an RX 6750 XT, for a 3.9 MB frame (1282×752):
+**Frames never visit system memory** where the driver can share
+textures between Direct3D and Vulkan (`VK_KHR_external_memory_win32` and
+`VK_KHR_win32_keyed_mutex`; AMD's driver has both). Every frame on its way
+to the screen, captured or generated, lives in a texture both devices use
+in place:
 
-| step | time |
-|---|---:|
-| read the captured texture back from Direct3D | 0.8 ms |
-| upload to grilly, convert both ways, read the result back | 1.5 ms |
-| copy for the presenter | 0.7 ms |
+1. Direct3D copies the captured frame into a shared texture, on the GPU.
+2. grilly copies it from there into a tensor, generates, and copies each
+   generated frame into a shared texture of its own, on the GPU.
+3. The presenter copies the shared texture into the overlay's swap
+   chain, on the GPU.
 
-At 1920×1080 the middle row is 3.3 ms. The upload goes to host-visible
-write-combined memory and the result is written to host-visible cached
-memory, which is a fifth faster than staging both through VRAM (1.9 and
-4.1 ms). None of this is the PCIe link, which carries ten times as much;
-it is the copies through system memory and the wait each crossing
-forces. A shared texture
-between Direct3D and Vulkan (stage 3 in [video.md](video.md)) removes
-all of it, and is what this version leaves to do.
+The two devices take turns on each texture through its keyed mutex, so
+neither reads a texture the other is still writing. The textures are
+recycled; one is free when the presenter has shown it. Where the driver
+cannot share, frames cross through system memory instead, as they did
+before (`--via-memory` forces that, for comparing the two).
 
-All of the work for one captured frame, on the same card with nothing
+All of the work for one captured frame, on an RX 6750 XT with nothing
 else using it, a 30 fps clip in a player window on a 75 Hz display. The
 source's frame time is 33 ms:
 
-| window | block matching | RIFE, flow at 1/2 scale |
-|---|---:|---:|
-| 962×572 | 4.0 ms | 11.9 ms |
-| 1282×752 | 6.0 ms | 16.0 ms |
-| 1602×932 | 9.2 ms | 21.9 ms |
+| window | block matching | RIFE, flow at 1/2 scale | RIFE, full scale |
+|---|---:|---:|---:|
+| 962×572 | 2.1 ms | 10.3 ms | |
+| 1282×752 | 3.3 ms | 13.2 ms | 20.8 ms |
+| 1602×932 | 5.0 ms | 17.2 ms | |
 
-Every row holds real time, with at most 4 frames in 577 shown more than
-5 ms late. RIFE with the flow at full scale does not at 1282×752, and
-the overload rule above stops it. **Another program using the GPU
-changes these numbers a great deal**: measured while a second compute
-job was running on the card, the 1282×752 row was 12.9 and 25.8 ms.
+Through system memory the same frames took 6.0 and 15.9 ms at 1282×752,
+and 21.6 ms for RIFE at 1602×932: the crossings cost about 3 ms a frame
+at that size. Every row holds real time, with at most 1 frame in 470
+shown more than 5 ms late. **Another program using the GPU changes these
+numbers a great deal**: measured while a second compute job was running
+on the card, the 1282×752 row (through system memory) was 12.9 and 25.8
+ms.
 
 ## Limits
 

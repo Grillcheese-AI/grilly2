@@ -1,14 +1,16 @@
 //! Captured frames in, generated frames out.
 //!
 //! [`Generator`] holds the previous frame on the GPU. Each captured frame
-//! (BGRA8 bytes, as a mapped Direct3D texture gives them) is uploaded and
-//! converted once; the frames between it and the previous one come back as
-//! BGRA8 bytes ready for a swap chain. The newer source frame itself is
-//! not returned: the caller already has its bytes.
+//! is converted once, and the frames between it and the previous one are
+//! made from the two. The newer source frame itself is not returned: the
+//! caller already has it.
 //!
-//! This is the CPU bridge: one upload per captured frame and one read-back
-//! per generated frame. It is the seam the zero-copy bridge (docs/video.md,
-//! stage 3) replaces; nothing above it changes.
+//! Two ways in and out. [`Generator::push_gpu`] takes the frame as a GPU
+//! tensor of BGRA8 words and leaves the generated frames on the GPU: what
+//! the program uses when frames arrive in textures shared with Direct3D.
+//! [`Generator::push`] takes BGRA8 bytes and returns bytes, one upload
+//! and one read-back each: the way through system memory, where textures
+//! cannot be shared. Both generate the same pixels.
 
 use std::path::Path;
 
@@ -148,15 +150,9 @@ impl Generator {
                 bytes.len()
             )));
         }
-        let multiple = self.method.size_multiple();
-        let (pw, ph) = (
-            width.next_multiple_of(multiple),
-            height.next_multiple_of(multiple),
-        );
-        // host-visible memory for the two crossings: the captured frame is
-        // written where the GPU can read it, and generated frames are
-        // written where the host can read them, with no staging copy
-        // between (measured: a fifth off the round trip)
+        // host-visible memory: the captured frame is written where the GPU
+        // can read it, with no staging copy (measured: a fifth off the
+        // round trip)
         let words = Tensor::from_bytes_in(
             &self.device,
             bytes,
@@ -164,7 +160,24 @@ impl Generator {
             DType::I32,
             MemClass::Upload,
         )?;
-        let rgb = bgra_to_rgb(&words, width, height, pitch / 4, pw, ph)?;
+        self.hold_words(&words, width, height, pitch / 4)
+    }
+
+    /// A frame already on the GPU: `words` holds `height` rows of `pitch`
+    /// BGRA8 pixels, one int32 each.
+    fn hold_words(
+        &self,
+        words: &Tensor,
+        width: usize,
+        height: usize,
+        pitch: usize,
+    ) -> Result<Held> {
+        let multiple = self.method.size_multiple();
+        let (pw, ph) = (
+            width.next_multiple_of(multiple),
+            height.next_multiple_of(multiple),
+        );
+        let rgb = bgra_to_rgb(words, width, height, pitch, pw, ph)?;
         let prepared = match &self.method {
             Method::Rife { model, .. } => Some(model.prepare(rgb.reshape(&[1, 3, ph, pw])?)?),
             Method::Motion { .. } => None,
@@ -177,12 +190,10 @@ impl Generator {
         })
     }
 
-    /// Take the next captured frame. Returns the `factor - 1` frames
-    /// between the previous frame and this one, oldest first, each as
-    /// `width * height * 4` bytes of BGRA8 with no row padding. Returns
-    /// nothing for the first frame, or when the size changed.
-    pub fn push(&mut self, frame: Captured<'_>) -> Result<Vec<Vec<u8>>> {
-        let current = self.hold(frame)?;
+    /// The frames between the held frame and `current`, which becomes the
+    /// held frame, as (height, width) int32 BGRA tensors in memory of class
+    /// `mem`. Nothing for the first frame, or when the size changed.
+    fn generate(&mut self, current: Held, mem: MemClass) -> Result<Vec<Tensor>> {
         let previous = self.previous.replace(current);
         let (Some(a), Some(b)) = (previous, self.previous.as_ref()) else {
             return Ok(Vec::new());
@@ -203,7 +214,7 @@ impl Generator {
                 for t in times {
                     let rgb =
                         framegen::interpolate(&a.rgb, &b.rgb, &vectors, t, *block, *occlusion)?;
-                    frames.push(rgb_to_bgra_in(&rgb, w, h, MemClass::Readback)?);
+                    frames.push(rgb_to_bgra_in(&rgb, w, h, mem)?);
                 }
             }
             Method::Rife { model, scale } => {
@@ -213,17 +224,39 @@ impl Generator {
                 );
                 for t in times {
                     let rgb = model.interpolate(pa, pb, t, *scale, h, w)?;
-                    frames.push(rgb_to_bgra_in(
-                        &rgb.reshape(&[3, h, w])?,
-                        w,
-                        h,
-                        MemClass::Readback,
-                    )?);
+                    frames.push(rgb_to_bgra_in(&rgb.reshape(&[3, h, w])?, w, h, mem)?);
                 }
             }
         }
+        Ok(frames)
+    }
+
+    /// Take the next captured frame. Returns the `factor - 1` frames
+    /// between the previous frame and this one, oldest first, each as
+    /// `width * height * 4` bytes of BGRA8 with no row padding. Returns
+    /// nothing for the first frame, or when the size changed.
+    pub fn push(&mut self, frame: Captured<'_>) -> Result<Vec<Vec<u8>>> {
+        let current = self.hold(frame)?;
+        let frames = self.generate(current, MemClass::Readback)?;
         // one read-back each; the first one submits everything recorded above
         frames.iter().map(Tensor::to_bytes).collect()
+    }
+
+    /// [`Generator::push`] for a frame already on the GPU, with the
+    /// generated frames left there: `words` is a (height, width) int32
+    /// tensor of BGRA8 pixels, and so is each frame returned. Nothing is
+    /// submitted; the caller records what it does with the frames (a copy
+    /// into a shared texture) and submits when it wants them.
+    pub fn push_gpu(&mut self, words: &Tensor) -> Result<Vec<Tensor>> {
+        let s = words.shape();
+        if words.dtype() != DType::I32 || s.len() != 2 || s[0] == 0 || s[1] == 0 {
+            return Err(Error::Shape(format!(
+                "a frame on the GPU must be a (height, width) int32 tensor, got {:?} {s:?}",
+                words.dtype()
+            )));
+        }
+        let current = self.hold_words(words, s[1], s[0], s[1])?;
+        self.generate(current, MemClass::Device)
     }
 }
 
@@ -272,6 +305,42 @@ mod tests {
         }
         g.reset();
         assert!(g.push(captured).unwrap().is_empty());
+    }
+
+    #[test]
+    fn frames_on_the_gpu_give_the_same_frames_as_bytes() {
+        // the zero-copy path (push_gpu) and the host path (push) must
+        // generate the same pixels from the same frames
+        let device = Device::default_device().expect("a GPU");
+        let (w, h) = (96usize, 64usize);
+        let (first, second) = (frame(w, h, w * 4, 0), frame(w, h, w * 4, 6));
+        let mut by_bytes = Generator::new(device.clone(), Method::motion(), 3).unwrap();
+        let mut on_gpu = Generator::new(device.clone(), Method::motion(), 3).unwrap();
+        let captured = |bytes: &[u8]| -> Vec<Vec<u8>> {
+            let c = Captured {
+                bytes,
+                width: w,
+                height: h,
+                pitch: w * 4,
+            };
+            by_bytes.push(c).unwrap()
+        };
+        let mut captured = captured;
+        assert!(captured(&first).is_empty());
+        let want = captured(&second);
+        let words = |bytes: &[u8]| Tensor::from_bytes(&device, bytes, &[h, w], DType::I32).unwrap();
+        assert!(on_gpu.push_gpu(&words(&first)).unwrap().is_empty());
+        let got: Vec<Vec<u8>> = on_gpu
+            .push_gpu(&words(&second))
+            .unwrap()
+            .iter()
+            .map(|t| t.to_bytes().unwrap())
+            .collect();
+        assert_eq!(got.len(), 2);
+        assert_eq!(got, want);
+        assert!(on_gpu
+            .push_gpu(&Tensor::zeros(&device, &[4]).unwrap())
+            .is_err());
     }
 
     #[test]

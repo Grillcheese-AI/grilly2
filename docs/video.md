@@ -12,7 +12,7 @@ stages, in this order:
 |---|---|---|
 | 1 | frames on the GPU: 4:2:0 YUV to and from RGB tensors, a frame ring, file decode and encode | **done** |
 | 2 | frame generation: an in-between frame from two neighbours | **done**: motion-compensated, and learned (RIFE) ([below](#stage-2-frame-generation)) |
-| 3 | the D3D11 → Vulkan bridge: a window's frames into grilly without a CPU copy | planned; `grilly-live` crosses through system memory meanwhile |
+| 3 | the D3D11 → Vulkan bridge: a window's frames into grilly without a CPU copy | **done** for BGRA8 textures (`grilly_core::SharedTexture`), used by `grilly-live`; NV12/P010 decoder textures not yet |
 | 4 | any window, system-wide: capture it, generate, show an overlay | **done**: [`grilly-live`](live.md), by capture, not hooks |
 
 ## Stage 1: frames on the GPU
@@ -267,49 +267,49 @@ Whether 16-bit *tiles* would beat 32-bit ones is not measured.
 
 ## Stage 3: the D3D11 → Vulkan bridge
 
-Windows players present through Direct3D 11. The decoder's frames are
-D3D11 textures, NV12 or P010, and video processing and composition happen
-in D3D11. To get those frames into grilly without a round trip through
-host memory, the plan has five parts:
+Done for BGRA8, which is what Windows captures and displays.
+`grilly_core::SharedTexture` is a Direct3D 11 texture imported into
+grilly's Vulkan device: `Device::import_d3d11_texture` takes the NT
+handle of a texture created with
+`D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX`,
+and `read_into` / `write_from` record whole-image copies to and from an
+int32 tensor (one word per pixel, which `bgra_to_rgb` reads).
 
-1. **Share from D3D11.** The D3D11 side creates a texture with
-   `D3D11_RESOURCE_MISC_SHARED_NTHANDLE`, plus a shared `ID3D11Fence`. It
-   exports both as NT handles (`IDXGIResource1::CreateSharedHandle`,
-   `ID3D11Fence::CreateSharedHandle`).
-2. **Import into Vulkan.** grilly-sys imports the texture through
-   `VK_KHR_external_memory_win32` (`VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_TEXTURE_BIT`),
-   with a dedicated allocation (`VkMemoryDedicatedAllocateInfo`), after
-   asking `vkGetPhysicalDeviceImageFormatProperties2` whether the format
-   is importable from that handle type at all. It
-   imports the fence as a timeline semaphore through
-   `VK_KHR_external_semaphore_win32`.
-3. **Synchronise each frame.** Per frame, D3D11 copies the frame into the
-   shared texture and signals n. grilly waits for n, runs, and signals
-   n + 1. D3D11 waits for n + 1 on the GPU and reads the result back. The
-   CPU never blocks on any of it.
-4. **Match the adapter.** grilly must open the same adapter as the
-   player. Vulkan reports it as `VkPhysicalDeviceIDProperties::deviceLUID`,
-   DXGI as the adapter's LUID. On a machine with an integrated GPU and a
-   discrete one, the import fails unless the two match.
-5. **NV12 as an image.** An NV12 texture imports as
-   `VK_FORMAT_G8_B8R8_2PLANE_420_UNORM`, a multi-planar image. Taking the
-   frame after the video processor, as BGRA8 or RGB10A2, avoids that
-   format at first, at the cost of scaling and colour conversion already
-   having been applied.
+How it is built, in grilly-sys:
 
-This needs new pieces in grilly's GPU layer, all Windows-only. CI has no
-D3D11, so this stage is tested on the development machine:
+- **Extensions.** The device enables `VK_KHR_external_memory_win32` and
+  `VK_KHR_win32_keyed_mutex` where the driver offers them;
+  `Device::d3d11_supported` says whether it did.
+- **Import.** `vkGetPhysicalDeviceImageFormatProperties2` is asked first
+  whether a BGRA8 optimal-tiling image can be imported from a
+  `VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_TEXTURE_BIT` handle. The image is
+  then bound to the imported memory as a dedicated allocation
+  (`VkMemoryDedicatedAllocateInfo`), which a whole Direct3D texture
+  requires. It is moved out of the undefined layout once, at import, to
+  `VK_IMAGE_LAYOUT_GENERAL`, and stays there, so no later transition can
+  discard what Direct3D wrote.
+- **Images, not buffers.** Kernels read storage buffers, and an imported
+  texture has optimal tiling, so each crossing is one GPU-side copy
+  (`vkCmdCopyImageToBuffer` / `vkCmdCopyBufferToImage`). "Zero-copy"
+  means no CPU copy, not none at all.
+- **Synchronisation.** Each copy names the keyed-mutex keys this side
+  acquires and releases with. A batch that touches shared textures
+  carries `VkWin32KeyedMutexAcquireReleaseInfoKHR` on its submission: it
+  takes the mutexes when submitted (waiting up to five seconds for
+  Direct3D) and gives them back when it has run. That is simpler than a
+  shared fence and timeline semaphore, and is all a copy in each
+  direction needs.
 
-- **Interop extensions.** Today grilly creates its instance and device
-  without the external-memory and external-semaphore extensions.
-- **Images, not buffers.** grilly's kernels read storage buffers. An
-  imported texture is a `VkImage` with optimal tiling, so it is not a
-  tensor's memory. One GPU-side copy (`vkCmdCopyImageToBuffer`), or a
-  kernel that reads the image and writes a tensor, is the realistic
-  minimum. "Zero-copy" means no CPU copy, not none at all.
-- **Semaphores on submit.** A batch has to wait on and signal an
-  imported semaphore. `grilly.graphed` replays recorded commands, and
-  its submit would carry them.
+Tested by a round trip (`cargo test -p grilly-live a_shared_texture`):
+Direct3D writes a texture and Vulkan must read those bytes, Vulkan
+writes it and Direct3D must read those, at an odd size; it is clean
+under the Vulkan validation layer. What `grilly-live` gains by it is in
+[live.md](live.md#what-it-costs).
+
+Not done: decoder textures (NV12, P010) as images of their own, which
+would let a player's video frames in before Direct3D's video processor
+converts them; and matching the adapter by LUID on a machine with two
+GPUs (grilly opens the first discrete one, Direct3D the default).
 
 ## Stage 4: any window
 

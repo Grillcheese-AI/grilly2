@@ -21,8 +21,9 @@ use ::windows::Win32::UI::Input::KeyboardAndMouse::{
 use ::windows::Win32::UI::WindowsAndMessaging::{
     DestroyWindow, DispatchMessageW, GetMessageW, KillTimer, SetTimer, MSG, WM_HOTKEY, WM_TIMER,
 };
-use grilly_core::Device;
+use grilly_core::{DType, Device, Tensor};
 
+use super::bridge::{self, Ring, Slot, KEY};
 use super::capture::Capture;
 use super::d3d::{D3d, Readback};
 use super::overlay::{Overlay, Presenter};
@@ -69,6 +70,9 @@ pub struct Options {
     /// magenta on generated frames, green on source frames. For seeing
     /// that the overlay is what is on screen, and which frames are which.
     pub mark: bool,
+    /// Cross between Direct3D and grilly through system memory even where
+    /// the driver can share textures (for comparing the two).
+    pub via_memory: bool,
 }
 
 /// What a run did.
@@ -88,6 +92,8 @@ pub struct Summary {
     /// The last captured frame's size.
     pub width: u32,
     pub height: u32,
+    /// Whether frames crossed in shared textures rather than system memory.
+    pub zero_copy: bool,
 }
 
 /// Set by Ctrl+C.
@@ -113,6 +119,7 @@ struct Shared {
     /// Frames queued for the presenter.
     pending: AtomicUsize,
     size: AtomicU64,
+    zero_copy: AtomicBool,
     error: Mutex<Option<String>>,
 }
 
@@ -126,23 +133,21 @@ impl Shared {
     }
 }
 
+/// Where a frame's pixels are.
+enum Picture {
+    /// In system memory: `height` rows of `pitch` bytes.
+    Pixels { bytes: Vec<u8>, pitch: usize },
+    /// In a texture shared with Direct3D.
+    Slot(Arc<Slot>),
+}
+
 /// A frame for the presenter.
 struct Item {
     due: f64,
-    bytes: Vec<u8>,
+    picture: Picture,
     width: u32,
     height: u32,
-    pitch: usize,
-}
-
-/// Stamp a `MARK`-pixel square of `bgra` in the top-left corner of a frame.
-fn mark(bytes: &mut [u8], width: u32, height: u32, pitch: usize, bgra: [u8; 4]) {
-    const MARK: usize = 24;
-    for y in 0..MARK.min(height as usize) {
-        for x in 0..MARK.min(width as usize) {
-            bytes[y * pitch + x * 4..][..4].copy_from_slice(&bgra);
-        }
-    }
+    generated: bool,
 }
 
 const MAGENTA: [u8; 4] = [255, 0, 255, 255];
@@ -206,27 +211,28 @@ fn work(
             Method::rife(&device, weights, *scale).map_err(|e| e.to_string())?
         }
     };
+    // frames cross in shared textures where the driver allows
+    let zero_copy = !options.via_memory && device.d3d11_supported();
+    shared.zero_copy.store(zero_copy, Ordering::Relaxed);
+    let mut ring = zero_copy.then(|| Ring::new(d3d, &device));
     let mut generator =
-        Generator::new(device, method, options.factor).map_err(|e| e.to_string())?;
+        Generator::new(device.clone(), method, options.factor).map_err(|e| e.to_string())?;
     let mut capture = Capture::start(d3d, hwnd(target)).map_err(|e| describe("capture", e))?;
     let (mut pacer, mut schedule) = (Pacer::new(refresh, options.factor), Schedule::new());
     let (mut readback, mut bytes) = (Readback::default(), Vec::new());
 
-    let send = |due: f64, mut bytes: Vec<u8>, size: (u32, u32), pitch: usize, generated: bool| {
+    let send = |due: f64, picture: Picture, size: (u32, u32), generated: bool| {
         let (width, height) = size;
-        if options.mark {
-            let colour = if generated { MAGENTA } else { GREEN };
-            mark(&mut bytes, width, height, pitch, colour);
-        }
         shared.pending.fetch_add(1, Ordering::SeqCst);
         let _ = frames.send(Item {
             due,
-            bytes,
+            picture,
             width,
             height,
-            pitch,
+            generated,
         });
     };
+    let gpu = |e: grilly_core::Error| e.to_string();
 
     // Overload (see pacing::Load): once generating is found too slow, frames
     // pass through untouched until the window changes size or RETRY passes.
@@ -248,14 +254,42 @@ fn work(
             }
             let started = now();
             let (width, height, time) = (frame.width, frame.height, frame.time);
-            let pitch = readback
-                .read(d3d, &frame.texture, width, height, &mut bytes)
-                .map_err(|e| describe("read-back", e))?;
+            // the captured frame, in a shared texture or in system memory
+            let (source, pitch) = match ring.as_mut() {
+                Some(ring) => {
+                    let slot = ring.free(width, height)?;
+                    bridge::fill(d3d, &slot, &frame.texture, width, height)
+                        .map_err(|e| describe("copying the captured frame", e))?;
+                    (Some(slot), 0)
+                }
+                None => {
+                    let pitch = readback
+                        .read(d3d, &frame.texture, width, height, &mut bytes)
+                        .map_err(|e| describe("read-back", e))?;
+                    (None, pitch)
+                }
+            };
             drop(frame); // its texture goes back to the pool
             let read = now();
             shared
                 .size
                 .store((width as u64) << 32 | height as u64, Ordering::Relaxed);
+            let size = (width, height);
+            let source_picture = |bytes: &Vec<u8>| match &source {
+                Some(slot) => Picture::Slot(slot.clone()),
+                None => Picture::Pixels {
+                    bytes: bytes.clone(),
+                    pitch,
+                },
+            };
+            // the captured frame as a tensor, read from its shared texture
+            let words = |slot: &Slot| -> Result<Tensor, String> {
+                let words =
+                    Tensor::empty_typed(&device, &[height as usize, width as usize], DType::I32)
+                        .map_err(gpu)?;
+                slot.imported.read_into(&words, KEY, KEY).map_err(gpu)?;
+                Ok(words)
+            };
             let captured = Captured {
                 bytes: &bytes,
                 width: width as usize,
@@ -274,23 +308,49 @@ fn work(
             match step {
                 Step::Generate { interval } => {
                     budget = Some(interval);
-                    let between = generator.push(captured).map_err(|e| e.to_string())?;
+                    let behind = shared.pending.load(Ordering::SeqCst) > MAX_PENDING;
+                    let (between, made) = match (&source, ring.as_mut()) {
+                        (Some(slot), Some(ring)) => {
+                            let frames = generator.push_gpu(&words(slot)?).map_err(gpu)?;
+                            let made = frames.len();
+                            let mut out = Vec::new();
+                            for t in frames.iter().take(if behind { 0 } else { made }) {
+                                let target = ring.free(width, height)?;
+                                target.imported.write_from(t, KEY, KEY).map_err(gpu)?;
+                                out.push(Picture::Slot(target));
+                            }
+                            // run it all: the shared textures are handed on below
+                            device.synchronize().map_err(gpu)?;
+                            (out, made)
+                        }
+                        _ => {
+                            let frames = generator.push(captured).map_err(gpu)?;
+                            let made = frames.len();
+                            let out = frames
+                                .into_iter()
+                                .take(if behind { 0 } else { made })
+                                .map(|bytes| Picture::Pixels {
+                                    bytes,
+                                    pitch: width as usize * 4,
+                                })
+                                .collect::<Vec<_>>();
+                            (out, made)
+                        }
+                    };
                     let ready = now();
                     generated_at = ready;
                     let spacing = interval / options.factor as f64;
-                    let behind = shared.pending.load(Ordering::SeqCst) > MAX_PENDING;
-                    let shown = if behind { 0 } else { between.len() };
+                    let shown = between.len();
                     shared
                         .dropped
-                        .fetch_add((between.len() - shown) as u64, Ordering::Relaxed);
+                        .fetch_add((made - shown) as u64, Ordering::Relaxed);
                     let mut due = schedule.place(ready, spacing, shown + 1).into_iter();
-                    for image in between.into_iter().take(shown) {
-                        let due = due.next().expect("one each");
-                        send(due, image, (width, height), width as usize * 4, true);
+                    for picture in between {
+                        send(due.next().expect("one each"), picture, size, true);
                         shared.generated.fetch_add(1, Ordering::Relaxed);
                     }
                     let due = due.next().expect("one each");
-                    send(due, bytes.clone(), (width, height), pitch, false);
+                    send(due, source_picture(&bytes), size, false);
                     if shown > 0 {
                         shared
                             .generating_at
@@ -301,15 +361,18 @@ fn work(
                     // nothing to pair it with, or nothing to gain: show it as it is
                     generator.reset();
                     if step == Step::Hold {
-                        generator.push(captured).map_err(|e| e.to_string())?;
+                        match &source {
+                            Some(slot) => {
+                                generator.push_gpu(&words(slot)?).map_err(gpu)?;
+                                // the slot is handed on below; its read must have run
+                                device.synchronize().map_err(gpu)?;
+                            }
+                            None => {
+                                generator.push(captured).map_err(gpu)?;
+                            }
+                        }
                     }
-                    send(
-                        schedule.now(now()),
-                        bytes.clone(),
-                        (width, height),
-                        pitch,
-                        false,
-                    );
+                    send(schedule.now(now()), source_picture(&bytes), size, false);
                 }
             }
             let work = now() - started;
@@ -318,7 +381,7 @@ fn work(
                 .fetch_add((work * 1e6) as u64, Ordering::Relaxed);
             if trace {
                 eprintln!(
-                    "frame {:4}: {:5.1} ms after the last; read-back {:4.1} ms, generate {:5.1} ms, \
+                    "frame {:4}: {:5.1} ms after the last; capture copy {:4.1} ms, generate {:5.1} ms, \
                      hand-over {:4.1} ms; frame time {:5.1} ms",
                     shared.captured.load(Ordering::Relaxed),
                     (time - traced) * 1e3,
@@ -354,6 +417,7 @@ fn present(
     shared: &Shared,
     mut presenter: Option<Presenter>,
     frames: Receiver<Item>,
+    mark: bool,
 ) -> Result<(), String> {
     let mut queue: VecDeque<Item> = VecDeque::new();
     loop {
@@ -381,9 +445,14 @@ fn present(
             let item = queue.pop_front().expect("checked");
             shared.pending.fetch_sub(1, Ordering::SeqCst);
             if let Some(presenter) = presenter.as_mut() {
-                presenter
-                    .present(&item.bytes, item.width, item.height, item.pitch)
-                    .map_err(|e| describe("present", e))?;
+                let colour = mark.then_some(if item.generated { MAGENTA } else { GREEN });
+                match &item.picture {
+                    Picture::Pixels { bytes, pitch } => {
+                        presenter.present(bytes, item.width, item.height, *pitch, colour)
+                    }
+                    Picture::Slot(slot) => presenter.present_slot(slot, colour),
+                }
+                .map_err(|e| describe("present", e))?;
             }
             shared.presented.fetch_add(1, Ordering::Relaxed);
             if now() - item.due > LATE {
@@ -439,9 +508,9 @@ pub fn run(options: Options) -> Result<Summary, String> {
         })
     };
     let shower = {
-        let shared = shared.clone();
+        let (shared, mark) = (shared.clone(), options.mark);
         thread::spawn(move || {
-            if let Err(e) = present(&shared, presenter, from_worker) {
+            if let Err(e) = present(&shared, presenter, from_worker, mark) {
                 shared.fail(e);
             }
         })
@@ -545,5 +614,6 @@ pub fn run(options: Options) -> Result<Summary, String> {
         work_ms: shared.work_us.load(Ordering::Relaxed) as f64 / 1e3 / captured.max(1) as f64,
         width: (size >> 32) as u32,
         height: size as u32,
+        zero_copy: shared.zero_copy.load(Ordering::Relaxed),
     })
 }

@@ -3,7 +3,7 @@
 
 use ::windows::core::{w, Interface, Result};
 use ::windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
-use ::windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
+use ::windows::Win32::Graphics::Direct3D11::{ID3D11Texture2D, D3D11_BOX};
 use ::windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
 };
@@ -166,15 +166,9 @@ impl Presenter {
         })
     }
 
-    /// Show one frame: `height` rows of `pitch` bytes of BGRA8.
-    pub fn present(&mut self, bytes: &[u8], width: u32, height: u32, pitch: usize) -> Result<()> {
-        assert!(
-            pitch >= width as usize * 4
-                && bytes.len() >= pitch * (height as usize - 1) + width as usize * 4
-        );
-        // SAFETY: the back buffer is exactly `size`; `bytes` covers `height`
-        // rows of `pitch` (asserted above), which is what UpdateSubresource
-        // reads. No reference to a buffer is held across ResizeBuffers.
+    /// The back buffer, at `width` x `height`.
+    fn back_buffer(&mut self, width: u32, height: u32) -> Result<ID3D11Texture2D> {
+        // SAFETY: no reference to a buffer is held across ResizeBuffers.
         unsafe {
             if self.size != (width, height) {
                 self.chain.ResizeBuffers(
@@ -186,7 +180,59 @@ impl Presenter {
                 )?;
                 self.size = (width, height);
             }
-            let back: ID3D11Texture2D = self.chain.GetBuffer(0)?;
+            self.chain.GetBuffer(0)
+        }
+    }
+
+    /// Stamp a square of `bgra` in the back buffer's top-left corner.
+    fn mark(&self, back: &ID3D11Texture2D, bgra: [u8; 4]) {
+        const MARK: u32 = 24;
+        let (w, h) = (MARK.min(self.size.0), MARK.min(self.size.1));
+        let pixels: Vec<u8> = bgra
+            .iter()
+            .copied()
+            .cycle()
+            .take((w * h * 4) as usize)
+            .collect();
+        let region = D3D11_BOX {
+            left: 0,
+            top: 0,
+            front: 0,
+            right: w,
+            bottom: h,
+            back: 1,
+        };
+        // SAFETY: `pixels` holds h rows of w * 4 bytes, the region's size.
+        unsafe {
+            self.d3d.context.UpdateSubresource(
+                back,
+                0,
+                Some(&region),
+                pixels.as_ptr() as *const _,
+                w * 4,
+                0,
+            );
+        }
+    }
+
+    /// Show one frame: `height` rows of `pitch` bytes of BGRA8, with a
+    /// square of `mark` in its corner if given.
+    pub fn present(
+        &mut self,
+        bytes: &[u8],
+        width: u32,
+        height: u32,
+        pitch: usize,
+        mark: Option<[u8; 4]>,
+    ) -> Result<()> {
+        assert!(
+            pitch >= width as usize * 4
+                && bytes.len() >= pitch * (height as usize - 1) + width as usize * 4
+        );
+        let back = self.back_buffer(width, height)?;
+        // SAFETY: the back buffer is exactly width x height and `bytes`
+        // covers `height` rows of `pitch` (asserted above).
+        unsafe {
             self.d3d.context.UpdateSubresource(
                 &back,
                 0,
@@ -195,8 +241,33 @@ impl Presenter {
                 pitch as u32,
                 0,
             );
-            drop(back);
-            self.chain.Present(1, DXGI_PRESENT(0)).ok()
         }
+        if let Some(bgra) = mark {
+            self.mark(&back, bgra);
+        }
+        drop(back);
+        // SAFETY: a plain present of the chain's own buffer.
+        unsafe { self.chain.Present(1, DXGI_PRESENT(0)).ok() }
+    }
+
+    /// Show one frame held in a shared texture, copied on the GPU.
+    pub fn present_slot(
+        &mut self,
+        slot: &super::bridge::Slot,
+        mark: Option<[u8; 4]>,
+    ) -> Result<()> {
+        let (width, height) = (slot.shared.width, slot.shared.height);
+        let back = self.back_buffer(width, height)?;
+        slot.shared
+            .acquire(super::bridge::KEY, super::bridge::WAIT_MS)?;
+        // SAFETY: the slot and the back buffer are the same size and format.
+        unsafe { self.d3d.context.CopyResource(&back, &slot.shared.texture) };
+        slot.shared.release(super::bridge::KEY)?;
+        if let Some(bgra) = mark {
+            self.mark(&back, bgra);
+        }
+        drop(back);
+        // SAFETY: a plain present of the chain's own buffer.
+        unsafe { self.chain.Present(1, DXGI_PRESENT(0)).ok() }
     }
 }

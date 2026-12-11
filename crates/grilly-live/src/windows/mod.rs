@@ -4,10 +4,12 @@
 //! over the target. A worker captures frames and generates between them.
 //! A presenter shows each frame when it is due. They share one Direct3D 11
 //! device for capture and presentation; grilly's own Vulkan device does
-//! the generating, and frames cross between the two through system memory
-//! ([`crate::generator`]).
+//! the generating. Frames cross between the two in textures both devices
+//! use in place (`bridge`), or, where the driver cannot share them,
+//! through system memory (`crate::generator`'s byte interface).
 
 mod app;
+mod bridge;
 mod capture;
 mod d3d;
 mod overlay;
