@@ -165,3 +165,71 @@ def test_a_file_round_trips_through_pyav(tmp_path):
     # lossless x264 (crf 0) over flat 8x8 blocks: what is left is the 8-bit
     # code step plus the 4:2:0 round trip
     assert np.abs(back[3].numpy() - frames[3].numpy()).max() < 0.02
+
+
+# -- screen frames: BGRA8 ----------------------------------------------------
+#
+# Tolerance: none. A byte v becomes float32(v) * float32(1/255), one
+# correctly rounded multiply, so the tensor must equal numpy's result of
+# the same expression bit for bit, and back to bytes it must be exact.
+
+
+def test_bgra_to_rgb_is_one_exact_multiply_and_255_is_one():
+    ramp = np.arange(256, dtype=np.uint8)
+    image = np.zeros((4, 256, 4), np.uint8)
+    image[0, :, 0], image[1, :, 1], image[2, :, 2], image[3, :, 3] = ramp, ramp, ramp, ramp    # B, G, R, A rows
+    rgb = video.bgra_to_rgb(image).numpy()
+    want = ramp.astype(np.float32) * np.float32(1 / 255)
+    assert rgb.shape == (3, 4, 256)
+    assert np.array_equal(rgb[2, 0].view(np.uint32), want.view(np.uint32))      # blue plane, from the B row
+    assert np.array_equal(rgb[1, 1].view(np.uint32), want.view(np.uint32))
+    assert np.array_equal(rgb[0, 2].view(np.uint32), want.view(np.uint32))
+    assert rgb[0, 2, 255] == 1.0 and rgb[0, 2, 0] == 0.0
+    assert not rgb[:, 3].any()                                                  # alpha is not a colour
+
+
+@pytest.mark.parametrize("shape", [(1, 1), (7, 13), (64, 96), (33, 257)])
+def test_bgra_round_trip_is_exact(shape):
+    rng = np.random.default_rng(shape[0] * 1000 + shape[1])
+    image = rng.integers(0, 256, (*shape, 4), dtype=np.uint8)
+    back = video.rgb_to_bgra(video.bgra_to_rgb(image))
+    assert back.shape == image.shape and back.dtype == np.uint8
+    assert np.array_equal(back[..., :3], image[..., :3])
+    assert (back[..., 3] == 255).all()
+
+
+def test_bgra_padding_and_cropping():
+    rng = np.random.default_rng(9)
+    image = rng.integers(0, 256, (10, 14, 4), dtype=np.uint8)
+    padded = video.bgra_to_rgb(image, pad_to=(16, 32))
+    p = padded.numpy()
+    assert p.shape == (3, 16, 32)
+    assert np.array_equal(p[:, :10, :14], video.bgra_to_rgb(image).numpy())
+    assert not p[:, 10:].any() and not p[:, :, 14:].any()
+    assert np.array_equal(video.rgb_to_bgra(padded, size=(10, 14))[..., :3], image[..., :3])
+    with pytest.raises(Exception, match="into"):
+        video.bgra_to_rgb(image, pad_to=(8, 32))
+    with pytest.raises(Exception, match="from a"):
+        video.rgb_to_bgra(padded, size=(17, 32))
+    with pytest.raises(ValueError, match="BGRA"):
+        video.bgra_to_rgb(image[..., :3])
+
+
+def test_bgra_rows_longer_than_the_image():
+    # a mapped texture's rows have a pitch beyond the image's width
+    from grilly import _C
+
+    rng = np.random.default_rng(10)
+    h, w, pitch = 5, 6, 9
+    rows = rng.integers(0, 2**31 - 1, (h, pitch), dtype=np.int32)
+    rgb = grilly.Tensor._wrap(_C.video_bgra_to_rgb(grilly.from_numpy(rows)._t, w, h, pitch, w, h)).numpy()
+    tight = np.ascontiguousarray(rows[:, :w]).view(np.uint8).reshape(h, w, 4)
+    assert np.array_equal(rgb, video.bgra_to_rgb(tight).numpy())
+
+
+def test_rgb_to_bgra_clamps_and_rounds_half_to_even():
+    v = np.array([-1.0, 0.0, 0.5 / 255, 1.5 / 255, 2.5 / 255, 0.999, 1.0, 7.0, np.nan], np.float32)
+    rgb = grilly.from_numpy(np.broadcast_to(v, (3, 1, v.size)).copy())
+    out = video.rgb_to_bgra(rgb)[0, :, 0]
+    want = np.rint(np.clip(np.nan_to_num(v), 0, 1) * np.float32(255)).astype(np.uint8)
+    assert np.array_equal(out, want), (out, want)

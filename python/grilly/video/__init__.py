@@ -40,6 +40,7 @@ from .. import Tensor, _C, _require_tensor
 __all__ = [
     "yuv420_to_rgb", "nv12_to_rgb", "p010_to_rgb",
     "rgb_to_yuv420", "rgb_to_nv12", "rgb_to_p010",
+    "bgra_to_rgb", "rgb_to_bgra",
     "FrameRing", "decode", "encode",
     "motion", "interpolate", "FrameGenerator", "generate", "rife",
 ]
@@ -123,6 +124,31 @@ def rgb_to_nv12(rgb: Tensor, **kwargs) -> tuple[_np.ndarray, _np.ndarray]:
 def rgb_to_p010(rgb: Tensor, **kwargs) -> tuple[_np.ndarray, _np.ndarray]:
     """:func:`rgb_to_yuv420` to 10-bit P010 planes."""
     return rgb_to_yuv420(rgb, format="p010", **kwargs)
+
+
+def bgra_to_rgb(image: _np.ndarray, *, pad_to: tuple[int, int] | None = None) -> Tensor:
+    """A (3, H, W) RGB frame in [0, 1] from a screen frame: ``image`` is
+    (H, W, 4) uint8 in BGRA order, as Windows captures windows and as most
+    screen-grab libraries return them. ``pad_to=(height, width)`` makes the
+    frame that size with the image in the top-left corner and zeros
+    elsewhere (a network's size multiple)."""
+    image = _np.ascontiguousarray(image)
+    if image.dtype != _np.uint8 or image.ndim != 3 or image.shape[2] != 4:
+        raise ValueError(f"image: expected (H, W, 4) uint8 in BGRA order, got {image.dtype} {image.shape}")
+    h, w = image.shape[:2]
+    oh, ow = (h, w) if pad_to is None else pad_to
+    words = _g.from_numpy(image.view("<u4").reshape(h, w).view("<i4").copy())
+    return Tensor._wrap(_C.video_bgra_to_rgb(words._t, w, h, w, int(ow), int(oh)))
+
+
+def rgb_to_bgra(rgb: Tensor, *, size: tuple[int, int] | None = None) -> _np.ndarray:
+    """A (3, H, W) RGB frame as an (H, W, 4) uint8 BGRA image, alpha 255.
+    Values are clamped to [0, 1]. ``size=(height, width)`` takes only the
+    top-left of the frame, undoing ``bgra_to_rgb(pad_to=...)``."""
+    rgb = _frame(rgb, "rgb")
+    h, w = (rgb.shape[1], rgb.shape[2]) if size is None else size
+    words = Tensor._wrap(_C.video_rgb_to_bgra(rgb._t, int(w), int(h))).numpy()
+    return words.astype("<i4", copy=False).view(_np.uint8).reshape(int(h), int(w), 4).copy()
 
 
 class FrameRing:

@@ -106,6 +106,101 @@ fn video_interpolate(
     .map_err(err)
 }
 
+/// RIFE v4.26's fused forward pass (grilly_video::rife::Model).
+#[pyclass(name = "RifeModel", module = "grilly._C", frozen)]
+pub struct PyRifeModel {
+    model: grilly_video::rife::Model,
+}
+
+#[pymethods]
+impl PyRifeModel {
+    /// `names` and `tensors` are the network's state dict.
+    #[new]
+    fn new(names: Vec<String>, tensors: Vec<PyRef<'_, PyTensor>>) -> PyResult<Self> {
+        if names.len() != tensors.len() {
+            return Err(PyValueError::new_err("names and tensors differ in length"));
+        }
+        let table: std::collections::HashMap<&str, grilly_core::Tensor> = names
+            .iter()
+            .map(String::as_str)
+            .zip(tensors.iter().map(|t| t.inner.clone()))
+            .collect();
+        let model = grilly_video::rife::Model::load(|name| {
+            table.get(name).cloned().ok_or_else(|| {
+                grilly_core::Error::Invalid(format!("rife: the state dict has no {name:?}"))
+            })
+        })
+        .map_err(err)?;
+        Ok(PyRifeModel { model })
+    }
+
+    /// Encoder features of a padded (N, 3, H, W) frame.
+    fn encode(&self, py: Python<'_>, frame: &PyTensor) -> PyResult<PyTensor> {
+        let frame = frame.inner.clone();
+        py.detach(|| self.model.encode(&frame))
+            .map(wrap)
+            .map_err(err)
+    }
+
+    /// The frame at `t` between two padded frames with their features.
+    #[allow(clippy::too_many_arguments)]
+    fn interpolate(
+        &self,
+        py: Python<'_>,
+        frame0: &PyTensor,
+        features0: &PyTensor,
+        frame1: &PyTensor,
+        features1: &PyTensor,
+        t: f32,
+        scale: f64,
+        out_h: usize,
+        out_w: usize,
+    ) -> PyResult<PyTensor> {
+        let a = grilly_video::rife::Prepared {
+            frame: frame0.inner.clone(),
+            features: features0.inner.clone(),
+        };
+        let b = grilly_video::rife::Prepared {
+            frame: frame1.inner.clone(),
+            features: features1.inner.clone(),
+        };
+        py.detach(|| self.model.interpolate(&a, &b, t, scale, out_h, out_w))
+            .map(wrap)
+            .map_err(err)
+    }
+}
+
+/// A (3, out_h, out_w) RGB frame from BGRA8 words (see grilly_video::bgra_to_rgb).
+#[pyfunction]
+fn video_bgra_to_rgb(
+    py: Python<'_>,
+    words: &PyTensor,
+    width: usize,
+    height: usize,
+    pitch: usize,
+    out_width: usize,
+    out_height: usize,
+) -> PyResult<PyTensor> {
+    let words = words.inner.clone();
+    py.detach(|| grilly_video::bgra_to_rgb(&words, width, height, pitch, out_width, out_height))
+        .map(wrap)
+        .map_err(err)
+}
+
+/// BGRA8 words from the top-left of a (3, H, W) RGB frame (see grilly_video::rgb_to_bgra).
+#[pyfunction]
+fn video_rgb_to_bgra(
+    py: Python<'_>,
+    rgb: &PyTensor,
+    width: usize,
+    height: usize,
+) -> PyResult<PyTensor> {
+    let rgb = rgb.inner.clone();
+    py.detach(|| grilly_video::rgb_to_bgra(&rgb, width, height))
+        .map(wrap)
+        .map_err(err)
+}
+
 /// The frames, their features and the warp grid, as the RIFE kernels take them.
 #[pyclass(name = "RifeSources", module = "grilly._C", frozen)]
 pub struct PyRifeSources {
@@ -210,6 +305,9 @@ fn video_rife_blend(
 
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyRifeSources>()?;
+    m.add_class::<PyRifeModel>()?;
+    m.add_function(wrap_pyfunction!(video_bgra_to_rgb, m)?)?;
+    m.add_function(wrap_pyfunction!(video_rgb_to_bgra, m)?)?;
     m.add_function(wrap_pyfunction!(video_rife_assemble, m)?)?;
     m.add_function(wrap_pyfunction!(video_rife_update, m)?)?;
     m.add_function(wrap_pyfunction!(video_rife_blend, m)?)?;

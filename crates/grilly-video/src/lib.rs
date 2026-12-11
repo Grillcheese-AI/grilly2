@@ -37,7 +37,22 @@ const FROM_RGB: Kernel = Kernel {
     local_size: [256, 1, 1],
 };
 
-pub const KERNELS: &[Kernel] = &[TO_RGB, FROM_RGB];
+/// Bindings: BGRA words, out. Push: {W, H, pitch, OW, OH}.
+const BGRA_TO_RGB: Kernel = Kernel {
+    shader: "g2-bgra-to-rgb",
+    bindings: 2,
+    push_words: 5,
+    local_size: [256, 1, 1],
+};
+/// Bindings: rgb, out BGRA words. Push: {W, H, IW, IH}.
+const RGB_TO_BGRA: Kernel = Kernel {
+    shader: "g2-rgb-to-bgra",
+    bindings: 2,
+    push_words: 4,
+    local_size: [256, 1, 1],
+};
+
+pub const KERNELS: &[Kernel] = &[TO_RGB, FROM_RGB, BGRA_TO_RGB, RGB_TO_BGRA];
 
 /// How the samples are stored.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -241,4 +256,86 @@ pub fn rgb_to_yuv420(
     let uv = planes.pop().unwrap();
     let y = planes.pop().unwrap();
     Ok((y, uv))
+}
+
+// ── screen frames: BGRA8 ─────────────────────────────────────────────────
+
+fn dim(v: usize, what: &str) -> Result<u32> {
+    u32::try_from(v).map_err(|_| Error::Shape(format!("{what} = {v} exceeds u32")))
+}
+
+/// A (3, `out_height`, `out_width`) RGB frame in [0, 1] from a BGRA8 screen
+/// frame, as Windows captures it: `words` holds one int32 per pixel (B in
+/// the low byte), `pitch` of them to a row (at least `width`; a mapped
+/// texture's rows are often longer than the image). The output may be
+/// larger than the image: the image sits in the top-left corner and the
+/// rest is zeros, which is how a network with a size multiple is padded.
+pub fn bgra_to_rgb(
+    words: &Tensor,
+    width: usize,
+    height: usize,
+    pitch: usize,
+    out_width: usize,
+    out_height: usize,
+) -> Result<Tensor> {
+    if width == 0 || height == 0 || pitch < width || out_width < width || out_height < height {
+        return Err(Error::Shape(format!(
+            "bgra_to_rgb: a {width}x{height} image with pitch {pitch} into {out_width}x{out_height}"
+        )));
+    }
+    if words.dtype() != DType::I32 || words.numel() < pitch * (height - 1) + width {
+        return Err(Error::Shape(format!(
+            "bgra_to_rgb: expected int32 words covering {height} rows of pitch {pitch}, got {:?} {:?}",
+            words.dtype(),
+            words.shape()
+        )));
+    }
+    dim(3 * out_width * out_height, "bgra_to_rgb: output elements")?;
+    let out = Tensor::empty_typed(words.device(), &[3, out_height, out_width], DType::F32)?;
+    BGRA_TO_RGB.launch_flat(
+        words.device(),
+        &[Arg::Tensor(words), Arg::Tensor(&out)],
+        out_width * out_height,
+        &[
+            dim(width, "width")?,
+            dim(height, "height")?,
+            dim(pitch, "pitch")?,
+            dim(out_width, "output width")?,
+            dim(out_height, "output height")?,
+        ],
+    )?;
+    Ok(out)
+}
+
+/// The top-left `width` x `height` of a (3, H, W) RGB frame as BGRA8: a
+/// (`height`, `width`) int32 tensor, one word per pixel (B in the low
+/// byte, alpha 255). Values are clamped to [0, 1].
+pub fn rgb_to_bgra(rgb: &Tensor, width: usize, height: usize) -> Result<Tensor> {
+    let s = rgb.shape();
+    if rgb.dtype() != DType::F32 || s.len() != 3 || s[0] != 3 {
+        return Err(Error::Shape(format!(
+            "rgb_to_bgra: expected a float32 (3, H, W) frame, got {:?} {s:?}",
+            rgb.dtype()
+        )));
+    }
+    if width == 0 || height == 0 || width > s[2] || height > s[1] {
+        return Err(Error::Shape(format!(
+            "rgb_to_bgra: a {width}x{height} image from a {}x{} frame",
+            s[2], s[1]
+        )));
+    }
+    dim(rgb.numel(), "rgb_to_bgra: input elements")?;
+    let out = Tensor::empty_typed(rgb.device(), &[height, width], DType::I32)?;
+    RGB_TO_BGRA.launch_flat(
+        rgb.device(),
+        &[Arg::Tensor(rgb), Arg::Tensor(&out)],
+        width * height,
+        &[
+            dim(width, "width")?,
+            dim(height, "height")?,
+            dim(s[2], "frame width")?,
+            dim(s[1], "frame height")?,
+        ],
+    )?;
+    Ok(out)
 }

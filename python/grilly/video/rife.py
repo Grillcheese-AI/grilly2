@@ -166,9 +166,10 @@ class Rife:
 
     With ``fused=True`` (the default) the network runs through kernels
     that fold its elementwise work into the convolutions and into three
-    passes per block (see crates/grilly-video/src/rife.rs). The frame is
-    the plain network's, bit for bit; it only arrives sooner.
-    ``fused=False`` runs ``define``'s network as written.
+    passes per block: ``grilly_video::rife::Model``
+    (crates/grilly-video/src/rife.rs), the same code a program without
+    Python runs. The frame is the plain network's, bit for bit; it only
+    arrives sooner. ``fused=False`` runs ``define``'s network as written.
 
     The padded copy and encoder features of the two most recent frames are
     kept, so a stream pays for each frame once, not once per pair.
@@ -181,7 +182,7 @@ class Rife:
         self.net, self.fused = net, bool(fused)
         self.scale = self._check_scale(scale)
         self._frames: dict = {}       # id(frame) -> (frame, version, step, padded, features)
-        self._bases: dict = {}        # (h, w) -> (base_x, base_y, ppx, ppy)
+        self._model = None            # the fused forward pass, built on first use
 
     @classmethod
     def _check_scale(cls, scale) -> float:
@@ -237,54 +238,26 @@ class Rife:
         self._frames[id(frame)] = (frame, version, step, prepared, single, (h, w))
         return prepared, single, (h, w)
 
-    def _conv(self, x, conv, *, beta=None, residual=None, slope=0.2):
-        """``conv`` with what follows it folded in (``_C.conv2d_fused``)."""
-        from grilly import Tensor, _C
+    def _fused_model(self):
+        """The network's fused forward pass, in Rust
+        (crates/grilly-video/src/rife.rs), holding these same weights."""
+        from grilly import _C
 
-        return Tensor._wrap(_C.conv2d_fused(
-            x._t, conv.weight._t, conv.bias._t, list(conv.stride), list(conv.padding), list(conv.dilation),
-            conv.groups, None if beta is None else beta._t, None if residual is None else residual._t, slope))
+        if self._model is None:
+            state = self.net.state_dict(keep_vars=True)
+            self._model = _C.RifeModel(list(state), [v._t for v in state.values()])
+        return self._model
 
     def _encode(self, x):
-        from grilly.nn import functional as F
+        from grilly import Tensor
 
-        e = self.net.encode
-        x = self._conv(self._conv(self._conv(x, e.cnn0), e.cnn1), e.cnn2)
-        return F.conv_transpose2d(x, e.cnn3.weight, e.cnn3.bias, 2, 1)
-
-    def _base(self, h: int, w: int):
-        import grilly as g
-
-        if (h, w) not in self._bases:
-            per_pixel = _np.array([2.0 / (w - 1.0), 2.0 / (h - 1.0)], _np.float32)
-            self._bases = {(h, w): (g.from_numpy(_np.linspace(-1.0, 1.0, w, dtype=_np.float32)),
-                                    g.from_numpy(_np.linspace(-1.0, 1.0, h, dtype=_np.float32)),
-                                    float(per_pixel[0]), float(per_pixel[1]))}
-        return self._bases[(h, w)]
+        return Tensor._wrap(self._fused_model().encode(x._t))
 
     def _fused(self, pa, pb, t: float, scale: float, out_h: int, out_w: int):
-        import math
-
-        from grilly import Tensor, _C
-        from grilly.nn import functional as F
+        from grilly import Tensor
 
         (img0, f0), (img1, f1) = pa, pb
-        n, _, h, w = img0.shape
-        base_x, base_y, ppx, ppy = self._base(h, w)
-        src = _C.RifeSources(img0._t, img1._t, f0._t, f1._t, base_x._t, base_y._t, ppx, ppy)
-        net, state = self.net, None
-        for block, s in zip((net.block0, net.block1, net.block2, net.block3, net.block4), net.SCALES):
-            s = s / scale
-            hs, ws = math.floor(h * (1.0 / s)), math.floor(w * (1.0 / s))
-            x = Tensor._wrap(_C.video_rife_assemble(src, state, hs, ws, s, t))
-            for layer in block.conv0:
-                x = self._conv(x, layer[0])
-            for res in block.convblock:
-                x = self._conv(x, res.conv, beta=res.beta, residual=x)
-            last = block.lastconv[0]
-            raw = F.conv_transpose2d(x, last.weight, last.bias, 2, 1)
-            state = _C.video_rife_update(raw._t, state, h, w, s)
-        return Tensor._wrap(_C.video_rife_blend(src, state, out_h, out_w))
+        return Tensor._wrap(self._fused_model().interpolate(img0._t, f0._t, img1._t, f1._t, t, scale, out_h, out_w))
 
 
 def _pad(x, ph: int, pw: int):
