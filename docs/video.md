@@ -26,7 +26,7 @@ for rgb in video.decode("clip.mp4"):          # (3, H, W) float32 in [0, 1]
     ...
 y, uv = video.rgb_to_nv12(rgb)                # numpy planes for an encoder
 video.encode(frames, "out.mp4", fps=60)       # frames: any iterable of RGB tensors
-```sh
+```
 
 | function | from | to |
 |---|---|---|
@@ -132,7 +132,7 @@ or simply skip generation, at the cut.
 
 ### Watching it
 
-```
+```sh
 pip install grilly2[video]             # PyAV
 python -m grilly.video clip.mp4                    # 2x, in an ffplay window
 python -m grilly.video clip.mp4 --factor 4         # 4x
