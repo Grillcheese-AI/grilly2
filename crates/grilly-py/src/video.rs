@@ -114,9 +114,11 @@ pub struct PyRifeModel {
 
 #[pymethods]
 impl PyRifeModel {
-    /// `names` and `tensors` are the network's state dict.
+    /// `names` and `tensors` are the network's state dict; `still` is
+    /// grilly_video::rife::Model::still.
     #[new]
-    fn new(names: Vec<String>, tensors: Vec<PyRef<'_, PyTensor>>) -> PyResult<Self> {
+    #[pyo3(signature = (names, tensors, still=0.0))]
+    fn new(names: Vec<String>, tensors: Vec<PyRef<'_, PyTensor>>, still: f32) -> PyResult<Self> {
         if names.len() != tensors.len() {
             return Err(PyValueError::new_err("names and tensors differ in length"));
         }
@@ -125,12 +127,13 @@ impl PyRifeModel {
             .map(String::as_str)
             .zip(tensors.iter().map(|t| t.inner.clone()))
             .collect();
-        let model = grilly_video::rife::Model::load(|name| {
+        let mut model = grilly_video::rife::Model::load(|name| {
             table.get(name).cloned().ok_or_else(|| {
                 grilly_core::Error::Invalid(format!("rife: the state dict has no {name:?}"))
             })
         })
         .map_err(err)?;
+        model.still = still;
         Ok(PyRifeModel { model })
     }
 
@@ -298,7 +301,7 @@ fn video_rife_blend(
     out_w: usize,
 ) -> PyResult<PyTensor> {
     let state = state.inner.clone();
-    py.detach(|| grilly_video::rife::blend(&src.borrow(), &state, out_h, out_w))
+    py.detach(|| grilly_video::rife::blend(&src.borrow(), &state, out_h, out_w, 0.0))
         .map(wrap)
         .map_err(err)
 }

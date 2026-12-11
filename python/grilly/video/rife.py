@@ -173,13 +173,22 @@ class Rife:
 
     The padded copy and encoder features of the two most recent frames are
     kept, so a stream pays for each frame once, not once per pair.
+
+    ``still`` > 0 copies, rather than warps, every pixel that is identical
+    in both frames and that the network's flow moves by less than that
+    many pixels. 0, the default, is the network as published. A screen
+    capture wants about 1: static text and interface would otherwise be
+    resampled by a fraction of a pixel and shimmer against the source
+    frames. On video it changes nothing worth having.
     """
 
     #: flow scales the network's size arithmetic is exact for
     SCALES = (0.25, 0.5, 1.0, 2.0, 4.0)
 
-    def __init__(self, net, *, scale: float = 1.0, fused: bool = True):
-        self.net, self.fused = net, bool(fused)
+    def __init__(self, net, *, scale: float = 1.0, fused: bool = True, still: float = 0.0):
+        self.net, self.fused, self.still = net, bool(fused), float(still)
+        if self.still and not self.fused:
+            raise ValueError("still is part of the fused path; it needs fused=True")
         self.scale = self._check_scale(scale)
         self._frames: dict = {}       # id(frame) -> (frame, version, step, padded, features)
         self._model = None            # the fused forward pass, built on first use
@@ -245,7 +254,7 @@ class Rife:
 
         if self._model is None:
             state = self.net.state_dict(keep_vars=True)
-            self._model = _C.RifeModel(list(state), [v._t for v in state.values()])
+            self._model = _C.RifeModel(list(state), [v._t for v in state.values()], self.still)
         return self._model
 
     def _encode(self, x):
@@ -272,11 +281,11 @@ def _pad(x, ph: int, pw: int):
     return x
 
 
-def load(weights=None, *, scale: float = 1.0, fused: bool = True) -> Rife:
+def load(weights=None, *, scale: float = 1.0, fused: bool = True, still: float = 0.0) -> Rife:
     """Load RIFE v4.26 from a safetensors file (default:
     :func:`default_weights`). ``scale`` is the model's default flow scale:
     0.5 estimates the flow at half resolution, which is faster and the
-    usual choice from 1080p up. ``fused`` is :class:`Rife`'s."""
+    usual choice from 1080p up. ``fused`` and ``still`` are :class:`Rife`'s."""
     import grilly as g
     from grilly.infer.safetensors import load_file
 
@@ -291,4 +300,4 @@ def load(weights=None, *, scale: float = 1.0, fused: bool = True) -> Rife:
     net.eval()
     for p in net.parameters():
         p.requires_grad_(False)
-    return Rife(net, scale=scale, fused=fused)
+    return Rife(net, scale=scale, fused=fused, still=still)

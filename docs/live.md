@@ -1,0 +1,163 @@
+# grilly-live: frame generation for any window
+
+`grilly-live` watches one window on a Windows desktop, generates the
+frames between the ones that window shows, and displays the result on top
+of it at a multiple of the frame rate. It works on any window: a video
+player, a browser, a game in a window. Nothing is injected into the
+program being watched.
+
+```sh
+cargo build --release -p grilly-live
+
+grilly-live --title "YouTube"                 # the first window whose title contains this
+grilly-live --foreground 5                    # whatever is in front in 5 seconds
+grilly-live --title mpv --method rife --scale 0.5
+```
+
+Ctrl+Alt+G, Ctrl+C, or closing the watched window stops it.
+`grilly-live --help` lists every option.
+
+It is the Windows program on top of [`grilly.video`](video.md): the same
+block matching and the same RIFE network, called from Rust, with no
+Python involved. RIFE needs its weights converted once
+(`tools/convert_rife.py`, see [video.md](video.md#learned-rife)).
+
+## How it works
+
+**Capture.** The window is captured with Windows' own capture API
+(Windows.Graphics.Capture), the one screen recorders use. It hands over
+each frame the window composes as a Direct3D 11 texture, with the time it
+was composed. Because the watched program is not touched, this works
+where hooks do not: browsers refuse injected code, and Secure Boot
+disables the usual way of injecting it. It also means the capture API's
+rules hold: **protected video is black**. A stream played with hardware
+DRM (most paid streaming in a browser) is delivered to the screen on a
+path capture cannot see, by design, and `grilly-live` does nothing about
+that.
+
+**Generation.** Each captured frame is converted to an RGB tensor on the
+GPU and paired with the one before it. `--method motion` (the default)
+is block matching: fast, and exact wherever nothing moves. `--method
+rife` is the learned network, better on everything block matching does
+badly. With `--factor 2` one frame is generated per pair; `--factor 3`
+makes two.
+
+**The overlay.** The result is shown in a borderless window placed
+exactly over the watched one and kept on top of it. The overlay is
+click-through: clicks, keys and the wheel all go to the window
+underneath, which keeps running normally and never knows. The overlay is
+shown only while the watched window is in front and frames are being
+generated; otherwise it hides and the real window is what is seen.
+
+**Pacing.** Nothing says what frame rate the content in a window has, so
+it is estimated from when frames arrive. Frames reach a display on its
+refresh ticks, so the gaps between them are uneven even for a steady
+source: 24 fps on a 60 Hz display arrives 2 and 3 ticks apart, and one
+player's 30 fps on a 75 Hz display was measured at 2, 2, 2, 4. The
+estimate is therefore the **mean** gap over the last 16 arrivals; a
+typical gap would be a rate the source never had. Output frames are then
+spaced evenly at that interval divided by the factor, one behind the
+other, however long each took to compute.
+
+- A gap of more than a quarter second, or several times the usual one,
+  is a pause or a seek: nothing is generated across it.
+- A source already changing as fast as the display can show twice over
+  (60 fps on a 60 Hz display) is left alone, and the overlay hides.
+- If generating takes more than 85% of the source's frame time for most
+  of a second, it cannot keep up: frames would be skipped, shown late,
+  and the GPU would never rest. `grilly-live` says so, stops generating
+  and shows the window as it is, and tries again when the window changes
+  size or after 30 seconds.
+
+**Static content stays untouched.** A window is mostly text and
+interface that is not moving. Block matching leaves it exactly as it is.
+RIFE on its own would resample it by a fraction of a pixel and make it
+shimmer against the source frames, so under `grilly-live` any pixel that
+is identical in both frames, and that the network's own flow moves by
+less than a pixel, is copied instead (`rife::Model::still`).
+
+Three threads do this: the main thread owns the overlay and follows the
+watched window; a worker captures and generates; a presenter shows each
+frame when it is due.
+
+## What it costs
+
+Frames cross between Direct3D (capture and display) and Vulkan (grilly)
+through system memory in this version: one read-back and one upload per
+captured frame, one read-back per generated frame, one copy per frame
+shown. On an RX 6750 XT, for a 3.9 MB frame (1282×752):
+
+| step | time |
+|---|---:|
+| read the captured texture back from Direct3D | 0.8 ms |
+| upload to grilly | 1.2 ms |
+| read the generated frame back | 1.6 ms |
+| copy for the presenter | 0.7 ms |
+
+At 1920×1080 the upload and read-back are 2.8 and 4.2 ms. That is not
+the PCIe link, which carries ten times as much; it is the copies through
+system memory and the wait each crossing forces. A shared texture
+between Direct3D and Vulkan (stage 3 in [video.md](video.md)) removes
+all of it, and is what this version leaves to do.
+
+All of the work for one captured frame, on the same card with nothing
+else using it, a 30 fps clip in a player window on a 75 Hz display. The
+source's frame time is 33 ms:
+
+| window | block matching | RIFE, flow at 1/2 scale |
+|---|---:|---:|
+| 962×572 | 4.0 ms | 11.9 ms |
+| 1282×752 | 6.0 ms | 16.0 ms |
+| 1602×932 | 9.2 ms | 21.9 ms |
+
+Every row holds real time, with at most 4 frames in 577 shown more than
+5 ms late. RIFE with the flow at full scale does not at 1282×752, and
+the overload rule above stops it. **Another program using the GPU
+changes these numbers a great deal**: measured while a second compute
+job was running on the card, the 1282×752 row was 12.9 and 25.8 ms.
+
+## Limits
+
+- **Protected video is black**, as above.
+- **Picture runs behind sound.** A frame can only be generated once the
+  next one has arrived, so the picture is one source frame plus the
+  generation time behind: about 40 to 55 ms at 30 fps. The sound is not
+  delayed to match.
+- **The whole window is interpolated**, interface included. Static parts
+  are untouched, but a scrolling page or an animated control gets
+  in-between frames like the video does.
+- **The output rate is a multiple of the source's, not the display's.**
+  30 fps doubled is 60 fps, which a 60 Hz or 120 Hz display shows evenly
+  and a 75 Hz display does not. Generating at the display's own rate
+  (2.5 frames per source frame on 75 Hz) needs arbitrary in-between
+  times per refresh; both generators can do that, the pacing does not
+  yet.
+- **Block matching garbles what it cannot match**: noise that changes
+  every frame, for instance. RIFE does not.
+- **Only while in front.** The overlay is topmost, so it hides whenever
+  the watched window is not the foreground window (`--always-show`
+  overrides that).
+- **One window, one display.** The watched window's display is assumed to
+  be the primary one when reading the refresh rate.
+- Windows 10 2004 or later. On Windows 10 the capture API draws a border
+  around a captured window; Windows 11 lets it be turned off, and
+  `grilly-live` does.
+
+## Checking it works
+
+`--mark` stamps a square in the top-left corner of every frame shown:
+magenta on generated frames, green on source frames. If the corner
+flickers between the two, the overlay is what is on screen and the
+frames are alternating as they should. `--no-overlay` captures and
+generates without showing anything, for measuring. The line printed each
+second, and the summary at the end, give the source's rate, the rate
+shown, and how many frames were late or dropped.
+
+Setting `GRILLY_LIVE_TRACE=1` prints, for every captured frame, the time
+since the last one and how long the read-back, the generation and the
+hand-over took.
+
+The Windows side has no automated test: CI has no desktop to capture.
+The pacing, the overload rule and the generator pipeline are plain Rust
+and are tested (`cargo test -p grilly-live`); the rest was checked by
+hand as described here.

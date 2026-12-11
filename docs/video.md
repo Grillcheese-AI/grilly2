@@ -12,8 +12,8 @@ stages, in this order:
 |---|---|---|
 | 1 | frames on the GPU: 4:2:0 YUV to and from RGB tensors, a frame ring, file decode and encode | **done** |
 | 2 | frame generation: an in-between frame from two neighbours | **done**: motion-compensated, and learned (RIFE) ([below](#stage-2-frame-generation)) |
-| 3 | the D3D11 → Vulkan bridge: a player's frames into grilly without a CPU copy | planned |
-| 4 | capture from players: hooks in a player or browser process | last, and not in this repository |
+| 3 | the D3D11 → Vulkan bridge: a window's frames into grilly without a CPU copy | planned; `grilly-live` crosses through system memory meanwhile |
+| 4 | any window, system-wide: capture it, generate, show an overlay | **done**: [`grilly-live`](live.md), by capture, not hooks |
 
 ## Stage 1: frames on the GPU
 
@@ -279,21 +279,28 @@ D3D11, so this stage is tested on the development machine:
   imported semaphore. `grilly.graphed` replays recorded commands, and
   its submit would carry them.
 
-## Stage 4: capture from players
+## Stage 4: any window
 
-To capture from players, code has to run inside each player process,
-hooking `IDXGISwapChain1::Present1` or `ID3D11VideoContext::VideoProcessorBlt`.
-That code is not a tensor framework, and it does not belong in this
-repository. These limits are known now:
+[`grilly-live`](live.md) does this: it captures a window with Windows'
+capture API, generates between the frames it captures, and shows the
+result in a click-through overlay on top. It is a separate crate
+(`crates/grilly-live`) over this module.
+
+It captures rather than hooks. Running code inside each player, on
+`IDXGISwapChain1::Present1` or `ID3D11VideoContext::VideoProcessorBlt`,
+was the other way, and it does not survive contact with the programs
+people actually watch video in:
 
 - **AppInit_DLLs.** Windows disables AppInit_DLLs when Secure Boot is on.
 - **Chromium browsers.** Chrome and Edge block unsigned DLLs injected into
   their processes. Their video also composes through DirectComposition
   overlays that `Present1` never sees.
 - **Protected content.** DRM video (PlayReady hardware DRM, as Netflix
-  uses) never reaches a surface a hook can read.
+  uses) never reaches a surface a hook can read. It is black to capture
+  too, and stays that way.
 
-To experiment before any of that, run a player that cooperates. mpv
+For tuning a model on real content, a player that cooperates is still the
+simplest source: mpv
 (`--vo=gpu-next`) exposes its video through user shaders, and a player can
 also be fed from `grilly.video.decode`. Either is enough to tune a model
 on real content.

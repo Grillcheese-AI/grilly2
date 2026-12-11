@@ -148,6 +148,30 @@ def test_each_frame_of_a_stream_is_prepared_once():
     assert not np.array_equal(changed, outs[2])
 
 
+def test_still_pixels_are_copied_and_the_rest_is_the_networks():
+    # the left half of the frame does not change; the right half moves
+    net = _random_net()
+    a, moved, _ = _pair(128, 128)
+    b = a.copy()
+    b[:, :, 64:] = moved[:, :, 64:]
+    ga, gb = grilly.from_numpy(a), grilly.from_numpy(b)
+    same = (a == b).all(axis=0)
+    assert same[:, :64].all() and not same[:, 64:].all()
+
+    plain = rife.Rife(net)(ga, gb).numpy()
+    # a threshold no flow reaches: every pixel identical in both frames is copied
+    kept = rife.Rife(net, still=1e30)(ga, gb).numpy()
+    assert np.array_equal(kept[:, same], a[:, same])
+    assert np.array_equal(kept[:, ~same].view(np.uint32), plain[:, ~same].view(np.uint32))
+    # the network alone resamples those pixels, which is what the rule is for
+    assert not np.array_equal(plain[:, same], a[:, same])
+    # a threshold every flow exceeds copies nothing: the network as published
+    barely = rife.Rife(net, still=1e-30)(ga, gb).numpy()
+    assert np.array_equal(barely.view(np.uint32), plain.view(np.uint32))
+    with pytest.raises(ValueError, match="fused"):
+        rife.Rife(net, fused=False, still=1.0)
+
+
 def test_scale_must_be_one_the_network_is_exact_for():
     net = rife.define(grilly)()
     with pytest.raises(ValueError, match="scale must be one of"):

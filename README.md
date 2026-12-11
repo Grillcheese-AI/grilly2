@@ -179,8 +179,20 @@ python -m grilly.video clip.mp4                             # 2x, in a window
 python -m grilly.video clip.mp4 --method rife --scale 0.5   # with the learned network
 ```
 
-`docs/video.md` has the conventions, how to get the RIFE weights, the
-measurements, and the plan for taking frames from Windows players.
+`docs/video.md` has the conventions, how to get the RIFE weights and the
+measurements.
+
+`grilly-live` (Windows) does the same for any window on the desktop, a
+browser included: it captures the window, generates the in-between
+frames, and shows them in a click-through overlay on top.
+
+```sh
+cargo build --release -p grilly-live
+grilly-live --title "YouTube" --method rife --scale 0.5
+```
+
+`docs/live.md` has how it works, what it costs and what it cannot do
+(protected video stays black).
 
 ## Coming from grilly v1
 

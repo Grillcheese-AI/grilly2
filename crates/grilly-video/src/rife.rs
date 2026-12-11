@@ -40,7 +40,7 @@ const UPDATE: Kernel = Kernel {
 const BLEND: Kernel = Kernel {
     shader: "g2-rife-blend",
     bindings: 6,
-    push_words: 7,
+    push_words: 8,
     local_size: [256, 1, 1],
 };
 
@@ -218,7 +218,17 @@ pub fn update(raw: &Tensor, state: Option<&Tensor>, h: usize, w: usize, s: f64) 
 /// The generated frame at (`out_h`, `out_w`), the top-left of the padded
 /// frame the network ran on: both frames warped by the state's flow and
 /// blended by its mask.
-pub fn blend(src: &Sources<'_>, state: &Tensor, out_h: usize, out_w: usize) -> Result<Tensor> {
+///
+/// With `still` > 0, a pixel identical in both frames whose flows are
+/// under `still` pixels is copied rather than warped (see
+/// [`Model::still`]). 0 is the network as published.
+pub fn blend(
+    src: &Sources<'_>,
+    state: &Tensor,
+    out_h: usize,
+    out_w: usize,
+    still: f32,
+) -> Result<Tensor> {
     let (n, h, w) = src.dims()?;
     check_state(state, n, h, w)?;
     if out_h == 0 || out_w == 0 || out_h > h || out_w > w {
@@ -235,6 +245,7 @@ pub fn blend(src: &Sources<'_>, state: &Tensor, out_h: usize, out_w: usize) -> R
         word(out_w, "output width")?,
         src.per_pixel[0].to_bits(),
         src.per_pixel[1].to_bits(),
+        still.max(0.0).to_bits(),
     ];
     BLEND.launch_flat(
         src.img0.device(),
@@ -362,6 +373,13 @@ pub struct Model {
     encoder_last: (Tensor, Tensor),
     blocks: Vec<Block>,
     grid: Mutex<Option<Grid>>,
+    /// Pixels that are identical in both frames and that the network's
+    /// flows move by less than this many pixels are copied to the output
+    /// instead of warped. 0, the default, is the network as published. A
+    /// captured window wants about 1: most of it is text and interface
+    /// that is not moving, and resampling it by a fraction of a pixel
+    /// makes it shimmer against the frames shown as they are.
+    pub still: f32,
 }
 
 impl Model {
@@ -403,6 +421,7 @@ impl Model {
             encoder_last,
             blocks,
             grid: Mutex::new(None),
+            still: 0.0,
         })
     }
 
@@ -511,7 +530,8 @@ impl Model {
                 )?;
                 state = Some(update(&raw, state.as_ref(), h, w, s)?);
             }
-            blend(&src, state.as_ref().expect("five blocks ran"), out_h, out_w)
+            let state = state.as_ref().expect("five blocks ran");
+            blend(&src, state, out_h, out_w, self.still)
         })
     }
 }
