@@ -73,6 +73,7 @@ dependencies = [
  "grilly-infer",
  "grilly-snn",
  "grilly-torch",
+ "grilly-video",
  "grilly-vsa",
  "pyo3",
 ]
@@ -93,6 +94,13 @@ dependencies = [
 
 [[package]]
 name = "grilly-torch"
+version = "0.1.0"
+dependencies = [
+ "grilly-core",
+]
+
+[[package]]
+name = "grilly-video"
 version = "0.1.0"
 dependencies = [
  "grilly-core",
