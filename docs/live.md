@@ -19,8 +19,8 @@ Ctrl+Alt+G, Ctrl+C, or closing the watched window stops it.
 
 It is the Windows program on top of [`grilly.video`](video.md): the same
 block matching and the same RIFE network, called from Rust, with no
-Python involved. RIFE needs its weights converted once
-(`tools/convert_rife.py`, see [video.md](video.md#learned-rife)).
+Python involved. RIFE needs its weights fetched once
+(`tools/fetch_rife.py`, see [video.md](video.md#learned-rife)).
 
 ## How it works
 

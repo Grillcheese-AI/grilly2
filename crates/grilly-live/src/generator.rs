@@ -38,13 +38,24 @@ impl Method {
         }
     }
 
-    /// RIFE from a converted checkpoint (tools/convert_rife.py).
+    /// RIFE from its safetensors weights (tools/fetch_rife.py).
     pub fn rife(device: &Device, weights: &Path, scale: f64) -> Result<Method> {
         rife::size_multiple(scale)?;
         let file = SafeTensorsFile::open(weights)
             .map_err(|e| Error::Invalid(format!("RIFE weights {}: {e}", weights.display())))?;
+        let names = file.keys();
         let mut model = rife::Model::load(|name| {
-            file.tensor(device, name)
+            // the authors' file says `block0.`; other releases of the same
+            // weights say `blocks.0.`
+            let other = name
+                .strip_prefix("block")
+                .and_then(|rest| rest.split_once('.'))
+                .map(|(index, rest)| format!("blocks.{index}.{rest}"));
+            let stored = match other {
+                Some(other) if !names.iter().any(|n| n == name) => other,
+                _ => name.to_string(),
+            };
+            file.tensor(device, &stored)
                 .map_err(|e| Error::Invalid(format!("RIFE weights: {name}: {e}")))
         })?;
         // a window is mostly text and interface that is not moving: copy it,

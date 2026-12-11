@@ -75,7 +75,7 @@ OPTIONS
                            rife: the learned network (needs its weights)
     --scale S              RIFE flow scale: 0.25, 0.5 (default) or 1
     --weights PATH         RIFE weights; default: grilly's cache
-                           (see tools/convert_rife.py)
+                           (see tools/fetch_rife.py)
     --factor N             frame-rate multiple (default 2)
     --seconds S            stop after S seconds
     --frames N             stop after N captured frames

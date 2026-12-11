@@ -168,18 +168,24 @@ frames = video.generate(video.decode("clip.mp4"), 2, method="rife", model=rife)
 python -m grilly.video clip.mp4 --method rife --scale 0.5
 ```
 
-**Weights.** They are not in this repository or the package. The authors
-publish them as a torch pickle; `tools/convert_rife.py` fetches the
-archive from their Hugging Face repository (`hzwer/RIFE`), checks its
-sha256, reads it with `torch.load(weights_only=True)` (which cannot run
-code from the file) and writes safetensors into grilly's cache
+**Weights.** They are not in this repository or the package.
+`tools/fetch_rife.py` downloads them once into grilly's cache
 (`~/.cache/grilly/rife/`, or `$GRILLY_CACHE`, or the file
-`$GRILLY_RIFE_WEIGHTS` names). That needs torch once, CPU is enough:
+`$GRILLY_RIFE_WEIGHTS` names):
 
 ```sh
-pip install torch safetensors huggingface_hub
-python tools/convert_rife.py
+pip install huggingface_hub
+python tools/fetch_rife.py
 ```
+
+By default it takes `rife_v4.26.safetensors` from the Hugging Face
+repository `Comfy-Org/Frame-Interpolation` and checks its sha256: already
+safetensors, so nothing is unpickled and torch is not needed. `--source
+authors` takes the authors' own archive (`hzwer/RIFE`) instead, a torch
+pickle, read with `torch.load(weights_only=True)`, which cannot run code
+from the file. The two hold the same numbers bit for bit; they name the
+network's blocks differently (`blocks.0.` and `block0.`), and grilly
+reads both.
 
 **`scale`** is the resolution the flow is estimated at, as a fraction of
 the frame: 1.0, 0.5 or 0.25 (also 2.0 and 4.0 for small frames). The

@@ -20,7 +20,7 @@ step, so the frame must be the same bits: ``to_bits``, no tolerance.
 
 The released weights are not in the repository. Tests that need them skip
 unless the converted file is where ``rife.default_weights()`` looks
-(``tools/convert_rife.py`` puts it there).
+(``tools/fetch_rife.py`` puts it there).
 """
 
 from __future__ import annotations
@@ -214,8 +214,27 @@ def test_wrapper_pads_and_crops_any_size():
     assert tuple(batch.shape) == (2, 3, 72, 100)
 
 
+def test_both_releases_names_load(tmp_path):
+    # the same weights are published with blocks named block0. and blocks.0.
+    from safetensors.numpy import save_file
+
+    net = _random_net()
+    state = {k: v.detach().numpy() for k, v in net.state_dict().items()}
+    assert rife._checkpoint_name("blocks.3.convblock.5.beta") == "block3.convblock.5.beta"
+    assert rife._checkpoint_name("encode.cnn0.weight") == "encode.cnn0.weight"
+    renamed = {(f"blocks.{k[5]}.{k[7:]}" if k.startswith("block") else k): v for k, v in state.items()}
+    assert any(k.startswith("blocks.") for k in renamed)
+    save_file(state, str(tmp_path / "authors.safetensors"))
+    save_file(renamed, str(tmp_path / "other.safetensors"))
+    a, b, _ = _pair(64, 64)
+    ga, gb = grilly.from_numpy(a), grilly.from_numpy(b)
+    first = rife.load(tmp_path / "authors.safetensors")(ga, gb).numpy()
+    second = rife.load(tmp_path / "other.safetensors")(ga, gb).numpy()
+    assert np.array_equal(first.view(np.uint32), second.view(np.uint32))
+
+
 def test_load_reports_missing_weights(tmp_path):
-    with pytest.raises(FileNotFoundError, match="convert_rife"):
+    with pytest.raises(FileNotFoundError, match="fetch_rife"):
         rife.load(tmp_path / "nothing.safetensors")
     with pytest.raises(ValueError, match="method"):
         video.interpolate(grilly.zeros(3, 8, 8), grilly.zeros(3, 8, 8), method="magic")
@@ -228,7 +247,9 @@ def test_load_reports_missing_weights(tmp_path):
 def test_released_weights_match_torch_and_find_the_middle_frame(scale, size):
     from safetensors.torch import load_file
 
-    state = {k: v for k, v in load_file(str(WEIGHTS)).items() if not k.startswith(("teacher.", "caltime."))}
+    # either release of the weights: the authors' names, or blocks.N for blockN
+    state = {rife._checkpoint_name(k): v for k, v in load_file(str(WEIGHTS)).items()}
+    state = {k: v for k, v in state.items() if not k.startswith(("teacher.", "caltime."))}
     ours, ref = _both(state)
     a, b, middle = _pair(*size)
     y, r = _run(ours, ref, a, b, 0.5, scale)

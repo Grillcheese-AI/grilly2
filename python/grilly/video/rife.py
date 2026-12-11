@@ -13,8 +13,8 @@ occlusion, and any ``t`` in (0, 1) comes from one pass.
     mid = rife(a, b)                            # (3, H, W) at t = 0.5
     third = rife(a, b, 1 / 3)
 
-The weights are the authors' ``flownet.pkl`` converted to safetensors;
-``tools/convert_rife.py`` does that once (docs/video.md). They are not
+The weights are the authors' released ones as safetensors;
+``tools/fetch_rife.py`` fetches them once (docs/video.md). They are not
 part of this package.
 
 :func:`define` holds the network, written once against the torch API.
@@ -147,6 +147,18 @@ def define(torch):
             return warped0 * mask + warped1 * (1 - mask)
 
     return IFNet
+
+
+def _checkpoint_name(name: str) -> str:
+    """A tensor's name as the authors' checkpoint has it. Other releases of
+    the same weights call the blocks ``blocks.0.`` where the authors'
+    file, and ``define``, say ``block0.``."""
+    head, dot, rest = name.partition(".")
+    if head == "blocks" and dot:
+        index, dot, rest = rest.partition(".")
+        if index.isdigit() and dot:
+            return f"block{index}.{rest}"
+    return name
 
 
 def default_weights() -> _Path:
@@ -292,9 +304,10 @@ def load(weights=None, *, scale: float = 1.0, fused: bool = True, still: float =
     path = _Path(weights) if weights is not None else default_weights()
     if not path.is_file():
         raise FileNotFoundError(
-            f"RIFE weights not found at {path}. Convert the authors' checkpoint once with "
-            "tools/convert_rife.py (see docs/video.md), or pass the path of a converted file.")
-    state = {k: v for k, v in load_file(str(path)).items() if not k.startswith(_TRAINING_ONLY)}
+            f"RIFE weights not found at {path}. Fetch them once with tools/fetch_rife.py "
+            "(see docs/video.md), or pass the path of a safetensors file of RIFE v4.26.")
+    state = {_checkpoint_name(k): v for k, v in load_file(str(path)).items()}
+    state = {k: v for k, v in state.items() if not k.startswith(_TRAINING_ONLY)}
     net = define(g)()
     net.load_state_dict(state, strict=True)
     net.eval()
