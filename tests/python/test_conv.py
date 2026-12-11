@@ -14,10 +14,17 @@ it is the same autograd call with ``|a|`` and ``|b|`` in place of ``a`` and
 print the worst ratio to it, so a regression shows as a ratio, not as a
 missed epsilon.
 
-**The tiled forward kernel against the direct one: bit-exact, case (a).**
-Both sum each output over the same taps in the same order with one fma a
-term. The tiled kernel multiplies a padding tap by zero where the direct
-one skips it, which changes nothing. So ``to_bits`` must agree.
+**The tiled kernels against the direct ones: bit-exact, case (a).** Each
+tiled kernel (convolution and transposed convolution, in three tile
+shapes) sums each output over the same taps in the same order as its
+direct kernel, one fma a term. A tiled kernel multiplies a tap outside
+the image by zero where the direct one skips it, which changes nothing.
+So ``to_bits`` must agree.
+
+**The fused convolution against the separate ops: bit-exact, case (a).**
+``conv2d_fused`` applies ``* scale``, ``+ residual`` and ``leaky_relu`` in
+the convolution kernel, each rounded on its own, so it is the same
+arithmetic as the four ops run one after another.
 
 **pixel_shuffle / pixel_unshuffle: bit-exact.** They move data and compute
 nothing.
@@ -165,6 +172,9 @@ TILED_CASES = [
     ((1, 64, 8, 8), 64, (1, 1), 1, 0, 1, 1, False),       # exactly one tile
     ((1, 2, 3, 3), 4, (3, 3), 1, 1, 1, 1, True),          # under one tile every way
     ((1, 8, 6, 6), 8, (3, 3), 1, 1, 1, 8, True),          # depthwise: 1 channel per group
+    ((2, 5, 19, 17), 9, (3, 3), 2, 1, 1, 1, True),        # the 256 x 16 tile, ragged
+    ((1, 12, 33, 21), 24, (3, 3), 1, 1, 1, 1, False),     # the 128 x 32 tile
+    ((1, 3, 40, 30), 4, (3, 3), 2, 1, 1, 1, True),        # 4 of a tile's 16 channels
 ]
 
 
@@ -183,6 +193,90 @@ def test_tiled_kernel_matches_direct_bit_for_bit(case):
     auto = grilly.Tensor._wrap(_C.conv2d(*args)).numpy()
     assert np.array_equal(direct.view(np.uint32), tiled.view(np.uint32))
     assert np.array_equal(direct.view(np.uint32), auto.view(np.uint32))
+
+
+# (N, Cin, H, W), Cout, (KH, KW), stride, padding, output_padding, groups, bias
+TILED_TRANSPOSE_CASES = [
+    ((2, 4, 6, 7), 3, (4, 4), 2, 1, 0, 1, True),
+    ((1, 32, 9, 11), 52, (4, 4), 2, 1, 0, 1, True),       # RIFE's last layer: the 64 x 64 tile
+    ((1, 16, 12, 10), 4, (4, 4), 2, 1, 0, 1, True),       # its encoder's: the 256 x 16 tile
+    ((1, 6, 5, 5), 4, (3, 3), 2, 1, 1, 2, False),         # groups; classes with 1 and 2 taps
+    ((2, 20, 7, 9), 24, (3, 3), 1, 1, 0, 1, True),        # stride 1: one class, the 128 x 32 tile
+    ((1, 8, 5, 6), 40, (2, 3), (3, 2), (0, 1), (2, 1), 1, True),
+    ((1, 8, 4, 4), 8, (2, 2), 3, 0, 1, 1, True),          # stride 3, kernel 2: classes with no tap
+    ((1, 70, 3, 3), 70, (3, 3), 2, 1, 1, 1, False),       # over one channel tile
+]
+
+
+@pytest.mark.parametrize("case", TILED_TRANSPOSE_CASES, ids=lambda c: f"{c[0]}-o{c[1]}-{c[2]}-s{c[3]}-g{c[6]}")
+def test_tiled_transposed_kernel_matches_direct_bit_for_bit(case):
+    from grilly import _C
+
+    xs, cout, ks, stride, padding, opad, groups, has_bias = case
+    rng = np.random.default_rng(abs(hash(str(case))) % 2**32)
+    x = _g(rng.standard_normal(xs))
+    w = _g(rng.standard_normal((xs[1], cout // groups, *ks)))
+    b = _g(rng.standard_normal(cout))._t if has_bias else None
+    args = (x._t, w._t, b, F._pair("s", stride), F._pair("p", padding), F._pair("o", opad), groups, [1, 1])
+    direct = grilly.Tensor._wrap(_C.conv_transpose2d(*args, "direct")).numpy()
+    tiled = grilly.Tensor._wrap(_C.conv_transpose2d(*args, "tiled")).numpy()
+    auto = grilly.Tensor._wrap(_C.conv_transpose2d(*args)).numpy()
+    assert np.array_equal(direct.view(np.uint32), tiled.view(np.uint32))
+    assert np.array_equal(direct.view(np.uint32), auto.view(np.uint32))
+
+
+def test_tiled_transposed_kernel_needs_dilation_one():
+    from grilly import _C
+
+    x, w = _g(np.ones((1, 8, 4, 4))), _g(np.ones((8, 8, 3, 3)))
+    args = (x._t, w._t, None, [1, 1], [0, 0], [0, 0], 1, [2, 2])
+    with pytest.raises(Exception, match="tiled kernel cannot run"):
+        _C.conv_transpose2d(*args, "tiled")
+    assert tuple(grilly.Tensor._wrap(_C.conv_transpose2d(*args)).shape) == (1, 8, 8, 8)     # auto: direct
+
+
+@pytest.mark.parametrize("xs,k,groups", [((1, 8, 9, 11), 8, 1), ((2, 24, 17, 15), 24, 1), ((1, 40, 20, 20), 40, 1),
+                                          ((1, 6, 5, 5), 3, 1), ((1, 8, 7, 7), 8, 8)])
+def test_fused_convolution_equals_the_separate_ops(xs, k, groups):
+    from grilly import _C
+
+    rng = np.random.default_rng(k)
+    x = _g(rng.standard_normal(xs))
+    w = _g(rng.standard_normal((k, xs[1] // groups, 3, 3)) * 0.2)
+    b = _g(rng.standard_normal(k))
+    beta = _g(rng.standard_normal((1, k, 1, 1)))
+    res = _g(rng.standard_normal((xs[0], k, *xs[2:])))
+    conv = F.conv2d(x, w, b, padding=1, groups=groups)
+
+    def fused(scale=None, residual=None, slope=None, bias=b):
+        return grilly.Tensor._wrap(_C.conv2d_fused(
+            x._t, w._t, None if bias is None else bias._t, [1, 1], [1, 1], [1, 1], groups,
+            None if scale is None else scale._t, None if residual is None else residual._t, slope)).numpy()
+
+    def same(got, want):
+        assert np.array_equal(got.view(np.uint32), want.numpy().view(np.uint32))
+
+    same(fused(), conv)
+    same(fused(slope=0.2), F.leaky_relu(conv, 0.2))
+    same(fused(scale=beta), conv * beta)
+    same(fused(residual=res), conv + res)
+    same(fused(beta, res, 0.2), F.leaky_relu(conv * beta + res, 0.2))
+    same(fused(beta, res, 0.2, bias=None), F.leaky_relu(F.conv2d(x, w, None, padding=1, groups=groups) * beta + res, 0.2))
+
+
+def test_fused_convolution_is_for_inference():
+    from grilly import _C
+
+    x, w = _g(np.ones((1, 4, 5, 5))), _g(np.ones((4, 4, 3, 3)), True)
+    args = (x._t, w._t, None, [1, 1], [1, 1], [1, 1], 1)
+    with pytest.raises(Exception, match="requires grad"):
+        _C.conv2d_fused(*args)
+    with grilly.no_grad():
+        assert tuple(grilly.Tensor._wrap(_C.conv2d_fused(*args)).shape) == (1, 4, 5, 5)
+        with pytest.raises(Exception, match="scale"):
+            _C.conv2d_fused(*args, _g(np.ones(3))._t)
+        with pytest.raises(Exception, match="residual"):
+            _C.conv2d_fused(*args, None, _g(np.ones((1, 4, 5, 4)))._t)
 
 
 def test_conv2d_unbatched_and_padding_strings():

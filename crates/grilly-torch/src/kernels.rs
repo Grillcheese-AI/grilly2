@@ -77,36 +77,65 @@ pub const LINEAR_BACKWARD: Kernel = Kernel {
     local_size: [16, 16, 1],
 };
 
-/// Direct 2-D convolution (g2-conv2d.glsl). Bindings: x, w, bias, out.
-/// Push: {N, C, H, W, K, OH, OW, KH, KW, SH, SW, PH, PW, DH, DW, G,
-/// has_bias}, shared by the two below. One invocation per output element.
+/// Direct 2-D convolution (g2-conv2d.glsl). Bindings: x, w, bias, out,
+/// scale, residual. Push: {N, C, H, W, K, OH, OW, KH, KW, SH, SW, PH, PW,
+/// DH, DW, G, flags, slope}; flags select the epilogue (bias, scale,
+/// residual, leaky_relu). One invocation per output element.
 pub const CONV2D: Kernel = Kernel {
     shader: "g2-conv2d",
-    bindings: 4,
-    push_words: 17,
+    bindings: 6,
+    push_words: 18,
     local_size: [256, 1, 1],
 };
 
-/// [`CONV2D`] as an implicit GEMM (g2-conv2d-tiled.glsl): the same
+const fn conv2d_tiled(shader: &'static str) -> Kernel {
+    Kernel {
+        shader,
+        bindings: 6,
+        push_words: 18,
+        local_size: [16, 16, 1],
+    }
+}
+
+/// [`CONV2D`] as an implicit GEMM (g2-conv2d-tiled.inc): the same
 /// bindings, push block and result. One 16x16 workgroup per tile of 64
 /// output pixels by 64 output channels; workgroups x = pixel tiles,
 /// y = groups * channel tiles.
-pub const CONV2D_TILED: Kernel = Kernel {
-    shader: "g2-conv2d-tiled",
-    bindings: 4,
-    push_words: 17,
-    local_size: [16, 16, 1],
-};
+pub const CONV2D_TILED: Kernel = conv2d_tiled("g2-conv2d-tiled");
+/// [`CONV2D_TILED`] in tiles of 128 pixels by 32 channels.
+pub const CONV2D_TILED_K32: Kernel = conv2d_tiled("g2-conv2d-tiled-k32");
+/// [`CONV2D_TILED`] in tiles of 256 pixels by 16 channels.
+pub const CONV2D_TILED_K16: Kernel = conv2d_tiled("g2-conv2d-tiled-k16");
 
 /// Convolution input gradient, and conv_transpose2d's forward
-/// (g2-conv2d-dgrad.glsl). Bindings: gy, w, bias, dx. One invocation per
-/// input element.
+/// (g2-conv2d-dgrad.glsl). Bindings: gy, w, bias, dx. Push: [`CONV2D`]'s
+/// first 17 words, the last being has_bias. One invocation per input
+/// element.
 pub const CONV2D_DGRAD: Kernel = Kernel {
     shader: "g2-conv2d-dgrad",
     bindings: 4,
     push_words: 17,
     local_size: [256, 1, 1],
 };
+
+const fn conv2d_dgrad_tiled(shader: &'static str) -> Kernel {
+    Kernel {
+        shader,
+        bindings: 4,
+        push_words: 19,
+        local_size: [16, 16, 1],
+    }
+}
+
+/// [`CONV2D_DGRAD`] as an implicit GEMM per stride class
+/// (g2-conv2d-dgrad-tiled.inc), dilation 1 only: the same bindings and
+/// result. Push: [`CONV2D_DGRAD`]'s, then {py, px}, the class a launch
+/// writes. Tiles of 64 written pixels by 64 written channels.
+pub const CONV2D_DGRAD_TILED: Kernel = conv2d_dgrad_tiled("g2-conv2d-dgrad-tiled");
+/// [`CONV2D_DGRAD_TILED`] in tiles of 128 pixels by 32 channels.
+pub const CONV2D_DGRAD_TILED_K32: Kernel = conv2d_dgrad_tiled("g2-conv2d-dgrad-tiled-k32");
+/// [`CONV2D_DGRAD_TILED`] in tiles of 256 pixels by 16 channels.
+pub const CONV2D_DGRAD_TILED_K16: Kernel = conv2d_dgrad_tiled("g2-conv2d-dgrad-tiled-k16");
 
 /// Convolution weight gradient (g2-conv2d-wgrad.glsl). Bindings: x, gy, dw.
 /// One workgroup of 64 per weight element, launched flat.
@@ -147,7 +176,12 @@ pub const ALL: &[Kernel] = &[
     LINEAR_BACKWARD,
     CONV2D,
     CONV2D_TILED,
+    CONV2D_TILED_K32,
+    CONV2D_TILED_K16,
     CONV2D_DGRAD,
+    CONV2D_DGRAD_TILED,
+    CONV2D_DGRAD_TILED_K32,
+    CONV2D_DGRAD_TILED_K16,
     CONV2D_WGRAD,
     RESIZE,
     GRID_SAMPLE,
