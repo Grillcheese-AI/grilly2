@@ -195,7 +195,7 @@ def decode(path, *, matrix: str | None = None, full_range: bool = False, stream:
     av = _av()
     with av.open(str(path)) as container:
         for frame in container.decode(video=stream):
-            h, w = frame.height, frame.width
+            h = frame.height
             planes = frame.to_ndarray(format="nv12")           # (H * 3/2, W) uint8
             m = matrix or ("bt709" if h >= 720 else "bt601")
             yield nv12_to_rgb(planes[:h], planes[h:], matrix=m, full_range=full_range)
