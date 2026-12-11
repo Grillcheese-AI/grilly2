@@ -280,6 +280,16 @@ workgroups fit on a compute unit, and the large layers slow down. Half
 math wins only on the small layers, where the GPU is under-filled
 anyway. None is kept.
 
+What does help the small layers is a smaller tile of the same kernel:
+16 x 4 pixels by 16 channels (`g2-conv2d-3x3-small`), taken by any 3x3
+layer the 32 x 8 x 32 tile would cover in fewer than 24 workgroups. On
+such layers it beats both the wide tile and the tiled kernel by 20 to
+30% (192 channels at 30×17: 1.35 ms for eight, against 1.65 tiled and
+1.90 wide); from 30 workgroups up the wide tile wins. In RIFE that is
+the coarsest block: 1.60 ms to 1.38, and a frame at 1080p, full scale,
+from 24.9 ms to 24.5 (stage by stage, without the encoder). A tile of 8 x 4 pixels by 16 channels, and one
+of 8 x 4 by 32, were slower than both.
+
 **Limits.**
 
 - Inference only. Training RIFE needs `grid_sample`'s gradient with

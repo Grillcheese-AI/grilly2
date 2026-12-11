@@ -226,14 +226,21 @@ def test_tiled_transposed_kernel_matches_direct_bit_for_bit(case):
 
 
 # (N, C, H, W), K, bias: 3x3, stride 1, padding 1, the patch kernel's shape
+# Layers the 32x8x32 tile would cover in fewer than 24 workgroups take the
+# 16x4x16 tile (conv.rs, MIN_WIDE_PATCH_GROUPS); both must give direct's bits.
 PATCH_CASES = [
+    # small tiles
     ((1, 28, 37, 66), 16, True),         # 28 channels in, odd sizes
     ((1, 32, 20, 40), 32, True),
-    ((2, 20, 9, 13), 48, True),          # C not a multiple of 8, K not of 32, ragged tiles
+    ((2, 20, 9, 13), 48, True),          # C not a multiple of 8, ragged tiles
     ((1, 64, 17, 30), 64, False),
-    ((1, 8, 33, 70), 24, True),
+    ((1, 8, 33, 70), 24, True),          # K not a multiple of 16
     ((1, 192, 9, 15), 192, True),        # RIFE's coarsest block
     ((3, 5, 4, 3), 7, True),             # smaller than one tile every way
+    # wide tiles
+    ((1, 21, 45, 100), 40, True),        # C not a multiple of 8, K not of 32, ragged tiles
+    ((2, 16, 30, 70), 36, False),        # two images
+    ((1, 64, 68, 120), 64, True),        # RIFE's third block
 ]
 
 

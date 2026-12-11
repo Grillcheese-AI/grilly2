@@ -121,6 +121,17 @@ pub const CONV2D_3X3: Kernel = Kernel {
     push_words: 18,
     local_size: [8, 8, 4],
 };
+/// [`CONV2D_3X3`] in tiles of 16 x 4 pixels by 16 channels
+/// (g2-conv2d-3x3-small.glsl), for layers too small to fill the GPU with
+/// the 32 x 8 x 32 tiles. The same bindings, push block and result.
+/// Workgroups: x = 16-column tiles, y = 4-row tiles, z = images *
+/// 16-channel tiles.
+pub const CONV2D_3X3_SMALL: Kernel = Kernel {
+    shader: "g2-conv2d-3x3-small",
+    bindings: 6,
+    push_words: 18,
+    local_size: [8, 4, 4],
+};
 
 /// [`CONV2D_DGRAD`] for a 4x4 kernel at stride 2, padding 1, no output
 /// padding (g2-conv-transpose-4x4s2.glsl): the input patch in shared
@@ -211,6 +222,7 @@ pub const ALL: &[Kernel] = &[
     CONV2D_TILED_K64N,
     CONV2D_TILED_K32N,
     CONV2D_3X3,
+    CONV2D_3X3_SMALL,
     CONV_TRANSPOSE_4X4S2,
     CONV2D_DGRAD,
     CONV2D_DGRAD_TILED,

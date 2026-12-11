@@ -160,7 +160,8 @@ pub enum Algo {
     /// g2-conv2d-dgrad-tiled*).
     Tiled,
     /// An input patch in shared memory, for the shapes a video network
-    /// uses most: 3x3 convolutions at stride 1, padding 1 (g2-conv2d-3x3),
+    /// uses most: 3x3 convolutions at stride 1, padding 1 (g2-conv2d-3x3 and
+    /// g2-conv2d-3x3-small),
     /// and 4x4 transposed convolutions at stride 2, padding 1
     /// (g2-conv-transpose-4x4s2).
     Patch,
@@ -201,15 +202,53 @@ const NARROW_PIXELS: usize = 64;
 /// Below this many workgroups a layer takes narrow tiles: the GPU has 40
 /// compute units, and each wants a few workgroups to hide its waits.
 const MIN_WIDE_GROUPS: usize = 160;
-/// 3x3 layers with fewer output pixels than this stay on the tiled kernel:
-/// there the patch kernel's workgroups are too few to fill the GPU
-/// (measured: 192 channels on 30x17, 0.22 ms against 0.19; 128 channels on
-/// 60x34 is already faster with patches, 0.15 against 0.19).
+/// Transposed layers with fewer written pixels than this stay on the tiled
+/// kernel: there the patch kernel's workgroups are too few to fill the GPU.
 const MIN_PATCH_PIXELS: usize = 1024;
-/// Nor with fewer output channels than this, which would leave most of a
-/// 32-channel tile empty (16 is still faster: 0.59 against 0.79 ms on
-/// 960x544).
+/// Nor with fewer channels than this, which would leave most of a tile
+/// empty (16 is still faster: 0.59 against 0.79 ms on 960x544).
 const MIN_PATCH_CHANNELS: usize = 16;
+
+/// A tile of the forward 3x3 patch kernels (g2-conv2d-3x3.inc): written
+/// columns, rows and channels per workgroup.
+struct PatchTile {
+    kernel: Kernel,
+    width: usize,
+    height: usize,
+    channels: usize,
+}
+
+impl PatchTile {
+    fn groups(&self, g: &Geometry) -> [usize; 3] {
+        [
+            g.ow.div_ceil(self.width),
+            g.oh.div_ceil(self.height),
+            g.n * g.k.div_ceil(self.channels),
+        ]
+    }
+}
+
+const PATCH_WIDE: PatchTile = PatchTile {
+    kernel: kernels::CONV2D_3X3,
+    width: 32,
+    height: 8,
+    channels: 32,
+};
+const PATCH_SMALL: PatchTile = PatchTile {
+    kernel: kernels::CONV2D_3X3_SMALL,
+    width: 16,
+    height: 4,
+    channels: 16,
+};
+/// A 3x3 layer that [`PATCH_WIDE`] would cover in fewer workgroups than
+/// this takes [`PATCH_SMALL`]. Measured on RX 6750 XT, 8 layers in a row,
+/// wide-tile workgroups in brackets: small tiles win at 192 channels on
+/// 30x17 [18] (1.35 ms against 1.65 tiled, 1.90 wide), 256 on 15x9 [16]
+/// and 32 on 60x34 [10]; wide tiles win at 96 channels on 60x34 [30]
+/// (1.08 against 1.42 small, 1.28 tiled) and everything larger. Below the
+/// line the small tiles also beat the tiled kernel, so no layer this
+/// shape needs it.
+const MIN_WIDE_PATCH_GROUPS: usize = 24;
 
 const TILES: [Tile; 3] = [
     Tile {
@@ -323,7 +362,12 @@ fn forward_raw(
         && g.padding == [1, 1]
         && g.dilation == [1, 1]
         && g.groups == 1;
-    let patch_groups = [g.ow.div_ceil(32), g.oh.div_ceil(8), g.n * g.k.div_ceil(32)];
+    let tile = if PATCH_WIDE.groups(g).iter().product::<usize>() >= MIN_WIDE_PATCH_GROUPS {
+        &PATCH_WIDE
+    } else {
+        &PATCH_SMALL
+    };
+    let patch_groups = tile.groups(g);
     let patch_launchable = patch_groups.iter().all(|&n| n > 0 && n <= MAX_GROUPS);
     let use_patch = match algo {
         Algo::Patch if patch_fits && patch_launchable => true,
@@ -334,24 +378,19 @@ fn forward_raw(
                     .into(),
             ))
         }
-        // where there are enough pixels to fill the GPU and channels to fill a tile
-        Algo::Auto => {
-            patch_fits
-                && patch_launchable
-                && g.k >= MIN_PATCH_CHANNELS
-                && g.n * g.oh * g.ow >= MIN_PATCH_PIXELS
-        }
+        // where there are channels to fill a tile
+        Algo::Auto => patch_fits && patch_launchable && g.k >= MIN_PATCH_CHANNELS,
         _ => false,
     };
     if use_patch {
         if out.numel() > 0 {
-            let local = kernels::CONV2D_3X3.local_size;
+            let local = tile.kernel.local_size;
             let threads = [
                 patch_groups[0] as u32 * local[0],
                 patch_groups[1] as u32 * local[1],
                 patch_groups[2] as u32 * local[2],
             ];
-            kernels::CONV2D_3X3.launch(x.device(), &args, threads, &push)?;
+            tile.kernel.launch(x.device(), &args, threads, &push)?;
         }
         return Ok(out);
     }
