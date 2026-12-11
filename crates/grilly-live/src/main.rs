@@ -84,6 +84,9 @@ OPTIONS
     --scale S              RIFE flow scale: 0.25, 0.5 (default) or 1
                            (1 drops to 0.5 for a while when it cannot
                            keep up)
+    --keep-generating      when generating is too slow (even after any drop
+                           to scale 0.5), carry on instead of showing the
+                           window as it is
     --weights PATH         RIFE weights; default: grilly's cache
                            (see tools/fetch_rife.py)
     --factor N             frame-rate multiple (default 2)
@@ -122,6 +125,7 @@ Ctrl+Alt+G, Ctrl+C, or closing the window stops it.";
             verbose: true,
             mark: false,
             via_memory: false,
+            keep_generating: false,
         };
         while let Some(flag) = args.next() {
             match flag.as_str() {
@@ -160,6 +164,7 @@ Ctrl+Alt+G, Ctrl+C, or closing the window stops it.";
                 "--always-show" => options.always_show = true,
                 "--mark" => options.mark = true,
                 "--via-memory" => options.via_memory = true,
+                "--keep-generating" => options.keep_generating = true,
                 "--quiet" => options.verbose = false,
                 other => return Err(format!("unknown argument {other:?}")),
             }

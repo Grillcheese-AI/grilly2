@@ -81,7 +81,10 @@ matching, with no frame shown late.
   (scale 1 costs about half as much again as 0.5); otherwise it stops
   generating and shows the window as it is. Either way it goes back to
   the setting asked for when the window changes size, or after 30
-  seconds, and measures it again.
+  seconds, and measures it again. With `--keep-generating` it never
+  stops: where nothing lower is left it says so once and carries on,
+  and some frames come late or are dropped. That suits a GPU shared
+  with other work for a while, where the overload passes.
 
 **Following the window in front.** With `--follow` there is no fixed
 window: whatever is in front is watched, and when another window comes

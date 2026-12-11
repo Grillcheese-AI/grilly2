@@ -77,6 +77,9 @@ pub struct Options {
     /// Cross between Direct3D and grilly through system memory even where
     /// the driver can share textures (for comparing the two).
     pub via_memory: bool,
+    /// Keep generating when even the lowest setting is too slow, instead
+    /// of showing the window as it is: say so once and carry on.
+    pub keep_generating: bool,
 }
 
 /// What a run did.
@@ -280,6 +283,7 @@ fn work(
     let mut lowered: Option<((u32, u32), f64)> = None;
     let mut resting = false;
     let (mut blank, mut told_blank) = (Blank::new(), false);
+    let mut told_slow = false;
 
     while !shared.quit.load(Ordering::SeqCst) {
         // a new window to watch: nothing about the old one carries over
@@ -525,25 +529,39 @@ fn work(
                 let share = load.ratio() * 100.0;
                 let was = generator.scale();
                 match (was, generator.lower_scale()) {
-                    (Some(was), Some(scale)) => eprintln!(
-                        "too slow to keep up at {width}x{height} with RIFE at scale {was}: generating \
-                         takes {share:.0}% of the time between frames. Using scale {scale} until the \
-                         window changes size, or for {RETRY:.0} s."
-                    ),
+                    (Some(was), Some(scale)) => {
+                        schedule.reset();
+                        eprintln!(
+                            "too slow to keep up at {width}x{height} with RIFE at scale {was}: \
+                             generating takes {share:.0}% of the time between frames. Using scale \
+                             {scale} until the window changes size, or for {RETRY:.0} s."
+                        );
+                    }
+                    // nothing changes: the run goes on as it was
+                    _ if options.keep_generating => {
+                        if !told_slow {
+                            told_slow = true;
+                            eprintln!(
+                                "too slow to keep up at {width}x{height}: generating takes \
+                                 {share:.0}% of the time between frames. Generating anyway \
+                                 (--keep-generating): frames may be shown late or dropped."
+                            );
+                        }
+                    }
                     _ => {
                         resting = true;
                         generator.reset();
+                        schedule.reset();
                         eprintln!(
                             "too slow to keep up at {width}x{height}: generating takes {share:.0}% of \
                              the time between frames. Showing the window as it is. A smaller window, \
-                             --method motion or a lower --scale would fit; it is tried again when the \
-                             window changes size, or in {RETRY:.0} s."
+                             --method motion, a lower --scale or --keep-generating would do; it is \
+                             tried again when the window changes size, or in {RETRY:.0} s."
                         );
                     }
                 }
                 lowered = Some(((width, height), now() + RETRY));
                 load.reset();
-                schedule.reset();
             }
             let n = shared.captured.fetch_add(1, Ordering::SeqCst) + 1;
             if options.frames.is_some_and(|limit| n >= limit) {
