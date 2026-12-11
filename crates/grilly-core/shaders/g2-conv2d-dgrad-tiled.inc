@@ -1,6 +1,7 @@
 // The body of the tiled transposed-convolution kernels (a convolution's
 // input gradient, g2-conv2d-dgrad's result). Not compiled alone: each
-// g2-conv2d-dgrad-tiled*.glsl defines TILE_M and TILE_K and includes this.
+// g2-conv2d-dgrad-tiled*.glsl defines TILE_K, the written channels per
+// tile (64, 32 or 16), and includes this.
 //
 //   dx[n, c, iy, ix] = bias[c] + sum over ky, kx, k of
 //       gy[n, k, oy, ox] * w[k, c - g*Cg, ky, kx]
@@ -14,8 +15,9 @@
 // That makes a class an ordinary matrix product,
 //   dx[m, c] = sum over r of A[m, r] * B[r, c],   r = (jy, jx, k),
 // with A gathered from gy (zero outside it) and B from the weight, tiled
-// exactly as g2-conv2d-tiled.inc tiles a convolution: 16x16 workgroups,
-// TILE_M pixels by TILE_K channels, chunks of 16 along r.
+// exactly as g2-conv2d-tiled.inc tiles a convolution: tiles of 64 pixels
+// by TILE_K channels, a 4 x 4 block per invocation, chunks of TILE_R
+// along r.
 //
 // At stride 2 with a 4x4 kernel each class has 2x2 taps, a quarter of the
 // kernel: the taps that miss are never visited at all.
@@ -27,7 +29,10 @@
 // Workgroups: x = pixel tiles of the class, y = (group, channel tile).
 // Bindings: gy, w, bias, dx. Push: g2-conv2d-dgrad's, then {py, px}.
 
-layout(local_size_x = 16, local_size_y = 16) in;
+#ifndef TILE_R
+#define TILE_R 16
+#endif
+layout(local_size_x = 16, local_size_y = TILE_K / 4) in;
 
 layout(std430, binding = 0) readonly buffer GY { float gy[]; };
 layout(std430, binding = 1) readonly buffer Wt { float w[]; };
@@ -42,11 +47,14 @@ layout(push_constant) uniform P {
     uint py, px;
 } p;
 
-const uint TM = uint(TILE_M);
+const uint TM = 64u;
 const uint TK = uint(TILE_K);
-const uint TR = 16u;
-const uint PI = TM / 16u;
-const uint KJ = TK / 16u;
+const uint TR = uint(TILE_R);
+const uint ROWS = TK / 4u;
+const uint NT = 16u * ROWS;
+const uint A_EACH = TR * TM / NT;
+const uint A_STEP = NT / TM;
+const uint B_EACH = TR * TK / NT;
 
 shared float As[TR][TM];
 shared float Bs[TR][TK];
@@ -86,62 +94,63 @@ void main() {
     int ay = int(aq / WA + qy);
     int ax = int(aq % WA + qx);
     uint gbase = (an * p.K + g * kg) * p.OH;
+    // and the tap column it loads for B
+    uint brr = tid % TR;
 
-    float acc[PI][KJ];
-    for (uint i = 0u; i < PI; ++i)
-        for (uint j = 0u; j < KJ; ++j) acc[i][j] = 0.0;
+    float acc[4][4];
+    for (uint i = 0u; i < 4u; ++i)
+        for (uint j = 0u; j < 4u; ++j) acc[i][j] = 0.0;
 
     for (uint r0 = 0u; r0 < R; r0 += TR) {
-        for (uint q = 0u; q < PI; ++q) {
-            uint rr = tid / TM + (256u / TM) * q;
-            uint r = r0 + rr;
+        // r = (jy * nkx + jx) * kg + kk, decoded once and stepped
+        uint rr = tid / TM;
+        uint r = r0 + rr;
+        uint t = r / kg;
+        uint kk = r - t * kg;
+        uint jy = nkx > 0u ? t / nkx : 0u;
+        uint jx = t - jy * nkx;
+        for (uint q = 0u; q < A_EACH; ++q) {
             float v = 0.0;
-            if (a_in && r < R) {
-                uint t = r / kg;
-                uint kk = r - t * kg;
-                uint jy = t / nkx;
-                uint jx = t - jy * nkx;
+            if (a_in && jy < nky) {
                 int oy = ay - int(jy);
                 int ox = ax - int(jx);
                 if (oy >= 0 && oy < int(p.OH) && ox >= 0 && ox < int(p.OW))
                     v = gy[(gbase + kk * p.OH + uint(oy)) * p.OW + uint(ox)];
             }
             As[rr][ap] = v;
+            rr += A_STEP;
+            kk += A_STEP;
+            while (kk >= kg) { kk -= kg; ++jx; }
+            while (jx >= nkx) { jx -= nkx; ++jy; }
         }
-        for (uint q = 0u; q < KJ; ++q) {
-            uint e = tid + 256u * q;
-            uint rr = e % TR;
-            uint cc = e / TR;
-            uint r = r0 + rr;
+        // B: this invocation's tap column, for channels tid / TR, + NT / TR, ...
+        uint rb = r0 + brr;
+        uint tb = rb / kg;
+        uint kb = rb - tb * kg;
+        uint jyb = nkx > 0u ? tb / nkx : 0u;
+        uint jxb = tb - jyb * nkx;
+        uint wb = ((g * kg + kb) * cg * p.KH + (ky0 + p.SH * jyb)) * p.KW + (kx0 + p.SW * jxb);
+        for (uint q = 0u; q < B_EACH; ++q) {
+            uint cc = (tid + NT * q) / TR;
             uint c = c0 + cc;
-            float v = 0.0;
-            if (c < cend && r < R) {
-                uint t = r / kg;
-                uint kk = r - t * kg;
-                uint jy = t / nkx;
-                uint jx = t - jy * nkx;
-                uint ky = ky0 + p.SH * jy;
-                uint kx = kx0 + p.SW * jx;
-                v = w[(((g * kg + kk) * cg + (c - g * cg)) * p.KH + ky) * p.KW + kx];
-            }
-            Bs[rr][cc] = v;
+            Bs[brr][cc] = (c < cend && rb < R) ? w[wb + (c - g * cg) * p.KH * p.KW] : 0.0;
         }
         barrier();
-        for (uint rr = 0u; rr < TR; ++rr) {
-            float a[PI], b[KJ];
-            for (uint i = 0u; i < PI; ++i) a[i] = As[rr][tx + 16u * i];
-            for (uint j = 0u; j < KJ; ++j) b[j] = Bs[rr][ty + 16u * j];
-            for (uint i = 0u; i < PI; ++i)
-                for (uint j = 0u; j < KJ; ++j) acc[i][j] = fma(a[i], b[j], acc[i][j]);
+        for (uint rr2 = 0u; rr2 < TR; ++rr2) {
+            float a[4], b[4];
+            for (uint i = 0u; i < 4u; ++i) a[i] = As[rr2][tx + 16u * i];
+            for (uint j = 0u; j < 4u; ++j) b[j] = Bs[rr2][ty + ROWS * j];
+            for (uint i = 0u; i < 4u; ++i)
+                for (uint j = 0u; j < 4u; ++j) acc[i][j] = fma(a[i], b[j], acc[i][j]);
         }
         barrier();
     }
 
-    for (uint j = 0u; j < KJ; ++j) {
-        uint c = c0 + ty + 16u * j;
+    for (uint j = 0u; j < 4u; ++j) {
+        uint c = c0 + ty + ROWS * j;
         if (c >= cend) continue;
         float bc = p.has_bias != 0u ? bias[c] : 0.0;
-        for (uint i = 0u; i < PI; ++i) {
+        for (uint i = 0u; i < 4u; ++i) {
             uint m = m0 + tx + 16u * i;
             if (m >= M) continue;
             uint n = m / planeA;

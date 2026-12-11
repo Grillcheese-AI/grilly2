@@ -175,31 +175,31 @@ pub struct Epilogue<'a> {
     pub negative_slope: Option<f32>,
 }
 
-/// A tile of the tiled kernels: written pixels by written channels. The
-/// three shapes hold the same 4096 outputs; a layer takes the narrowest
-/// that holds one group's channels, so its tiles are not mostly padding.
+/// A tile of the tiled kernels: 64 written pixels by `channels` written
+/// channels. A layer takes the narrowest tile that holds one group's
+/// channels, so its tiles are not mostly padding; a narrower tile is a
+/// smaller workgroup doing the same work per invocation.
 struct Tile {
-    pixels: usize,
     channels: usize,
     forward: Kernel,
     transposed: Kernel,
 }
 
+/// Pixels in every tile.
+const TILE_PIXELS: usize = 64;
+
 const TILES: [Tile; 3] = [
     Tile {
-        pixels: 256,
         channels: 16,
         forward: kernels::CONV2D_TILED_K16,
         transposed: kernels::CONV2D_DGRAD_TILED_K16,
     },
     Tile {
-        pixels: 128,
         channels: 32,
         forward: kernels::CONV2D_TILED_K32,
         transposed: kernels::CONV2D_DGRAD_TILED_K32,
     },
     Tile {
-        pixels: 64,
         channels: 64,
         forward: kernels::CONV2D_TILED,
         transposed: kernels::CONV2D_DGRAD_TILED,
@@ -226,7 +226,7 @@ const MIN_CHANNELS: usize = 4;
 fn tiling(pixels: usize, per_group: usize, groups: usize) -> Option<(&'static Tile, [u32; 2])> {
     let tile = tile_for(per_group);
     let (px, ch) = (
-        pixels.div_ceil(tile.pixels),
+        pixels.div_ceil(TILE_PIXELS),
         per_group.div_ceil(tile.channels) * groups,
     );
     (px > 0 && ch > 0 && px <= MAX_GROUPS && ch <= MAX_GROUPS)
@@ -272,9 +272,7 @@ fn forward_raw(
     let (pixels, kg) = (g.n * g.oh * g.ow, g.k / g.groups);
     let terms = g.c / g.groups * g.kh * g.kw;
     let plan = tiling(pixels, kg, g.groups);
-    let pays = kg >= MIN_CHANNELS
-        && terms >= MIN_TERMS
-        && plan.is_some_and(|(tile, _)| pixels >= tile.pixels);
+    let pays = kg >= MIN_CHANNELS && terms >= MIN_TERMS && plan.is_some() && pixels >= TILE_PIXELS;
     let tiled = choose(algo, plan.is_some(), pays, "conv2d")?;
     if out.numel() == 0 {
         return Ok(out);
@@ -315,9 +313,7 @@ fn dgrad_raw(
     let plan = tiling(largest, cg, g.groups);
     let terms = kg * g.kh.div_ceil(g.stride[0]) * g.kw.div_ceil(g.stride[1]);
     let unit_dilation = g.dilation == [1, 1];
-    let pays = cg >= MIN_CHANNELS
-        && terms >= MIN_TERMS
-        && plan.is_some_and(|(tile, _)| largest >= tile.pixels);
+    let pays = cg >= MIN_CHANNELS && terms >= MIN_TERMS && plan.is_some() && largest >= TILE_PIXELS;
     let tiled = choose(
         algo,
         unit_dilation && plan.is_some(),
@@ -335,7 +331,7 @@ fn dgrad_raw(
     for py in 0..g.stride[0].min(g.h) {
         for px in 0..g.stride[1].min(g.w) {
             let pixels = g.n * class(0, g.h, py) * class(1, g.w, px);
-            let tiles = pixels.div_ceil(tile.pixels) as u32;
+            let tiles = pixels.div_ceil(TILE_PIXELS) as u32;
             let channels = (cg.div_ceil(tile.channels) * g.groups) as u32;
             let mut class_push = push.clone();
             class_push.extend([py as u32, px as u32]);
