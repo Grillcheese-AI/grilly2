@@ -47,6 +47,8 @@ test = ["pytest", "torch"]
 # `from grilly.huggingface import AutoTokenizer` needs a real tokenizer.
 # CLAUDE.md §11: depend on it, do not write one.
 huggingface = ["tokenizers", "safetensors"]
+# grilly.video.decode() and encode() read and write files through PyAV
+video = ["av"]
 
 [project.scripts]
 # so a broken install can be diagnosed without knowing any Python

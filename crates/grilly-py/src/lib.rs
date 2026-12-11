@@ -9,6 +9,7 @@
 mod infer;
 mod ops;
 mod snn;
+mod video;
 mod vsa;
 
 use std::cell::RefCell;
@@ -471,6 +472,7 @@ fn _C(m: &Bound<'_, PyModule>) -> PyResult<()> {
     ops::register(m)?;
     infer::register(m)?;
     snn::register(m)?;
+    video::register(m)?;
     vsa::register(m)?;
     Ok(())
 }
