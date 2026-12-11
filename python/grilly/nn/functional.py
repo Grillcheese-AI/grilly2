@@ -12,8 +12,9 @@ from ..autograd import is_grad_enabled
 from .. import relu as _relu
 
 __all__ = [
-    "cosine_similarity", "cross_entropy", "dropout", "embedding", "gelu", "layer_norm", "linear",
-    "log_softmax", "mse_loss", "nll_loss", "normalize", "relu", "scaled_dot_product_attention", "sigmoid",
+    "conv2d", "conv_transpose2d", "cosine_similarity", "cross_entropy", "dropout", "embedding", "gelu",
+    "layer_norm", "leaky_relu", "linear", "log_softmax", "mse_loss", "nll_loss", "normalize",
+    "pixel_shuffle", "pixel_unshuffle", "prelu", "relu", "scaled_dot_product_attention", "sigmoid",
     "silu", "softmax", "tanh",
 ]
 
@@ -33,6 +34,104 @@ def relu(input: Tensor, inplace: bool = False) -> Tensor:
     if inplace:
         raise _not_yet("relu(inplace=True)")
     return _relu(input)
+
+
+def leaky_relu(input: Tensor, negative_slope: float = 0.01, inplace: bool = False) -> Tensor:
+    if inplace:
+        raise _not_yet("leaky_relu(inplace=True)")
+    x = _require_tensor("input", input)
+    return _ops.where(x > 0, x, x * negative_slope)
+
+
+def prelu(input: Tensor, weight: Tensor) -> Tensor:
+    """``max(0, x) + weight * min(0, x)``; weight has one element or one per
+    channel (dim 1)."""
+    x, w = _require_tensor("input", input), _require_tensor("weight", weight)
+    if w.dim() != 1:
+        raise RuntimeError(f"prelu: weight must be 1-d, got shape {tuple(w.shape)}")
+    if w.numel() != 1:
+        if x.dim() < 2 or x.shape[1] != w.numel():
+            raise RuntimeError(f"prelu: weight of {w.numel()} elements for input of shape {tuple(x.shape)} "
+                               "(expected one per channel, dim 1)")
+        w = w.reshape(1, w.numel(), *([1] * (x.dim() - 2)))
+    return _ops.where(x > 0, x, x * w)
+
+
+def _pair(name: str, v) -> list:
+    if isinstance(v, int):
+        return [v, v]
+    v = list(v)
+    if len(v) == 1:
+        return v * 2
+    if len(v) != 2:
+        raise RuntimeError(f"{name} must be an int or a pair of ints, got {v!r}")
+    return v
+
+
+def _batched(name: str, x: Tensor):
+    if x.dim() == 4:
+        return x, False
+    if x.dim() == 3:
+        return x.unsqueeze(0), True
+    raise RuntimeError(f"{name}: expected a 3-d (unbatched) or 4-d (batched) input, got shape {tuple(x.shape)}")
+
+
+def conv2d(input: Tensor, weight: Tensor, bias=None, stride=1, padding=0, dilation=1, groups: int = 1) -> Tensor:
+    x, unbatched = _batched("conv2d", _require_tensor("input", input))
+    w = _require_tensor("weight", weight)
+    stride, dilation = _pair("stride", stride), _pair("dilation", dilation)
+    if isinstance(padding, str):
+        if padding == "valid":
+            padding = [0, 0]
+        elif padding == "same":
+            if stride != [1, 1]:
+                raise RuntimeError("padding='same' is not supported for strided convolutions")
+            total = [dilation[d] * (w.shape[2 + d] - 1) for d in range(2)]
+            if any(t % 2 for t in total):
+                raise _not_yet("conv2d(padding='same') with an even kernel (asymmetric padding)")
+            padding = [t // 2 for t in total]
+        else:
+            raise RuntimeError(f"Invalid padding string {padding!r}, should be one of 'valid' or 'same'")
+    else:
+        padding = _pair("padding", padding)
+    b = None if bias is None else _require_tensor("bias", bias)._t
+    y = Tensor._wrap(_C.conv2d(x._t, w._t, b, stride, padding, dilation, int(groups)))
+    return y.squeeze(0) if unbatched else y
+
+
+def conv_transpose2d(input: Tensor, weight: Tensor, bias=None, stride=1, padding=0, output_padding=0,
+                     groups: int = 1, dilation=1) -> Tensor:
+    x, unbatched = _batched("conv_transpose2d", _require_tensor("input", input))
+    w = _require_tensor("weight", weight)
+    b = None if bias is None else _require_tensor("bias", bias)._t
+    y = Tensor._wrap(_C.conv_transpose2d(x._t, w._t, b, _pair("stride", stride), _pair("padding", padding),
+                                         _pair("output_padding", output_padding), int(groups),
+                                         _pair("dilation", dilation)))
+    return y.squeeze(0) if unbatched else y
+
+
+def pixel_shuffle(input: Tensor, upscale_factor: int) -> Tensor:
+    """(*, C * r^2, H, W) -> (*, C, H * r, W * r)."""
+    x, r = _require_tensor("input", input), int(upscale_factor)
+    if x.dim() < 3 or x.shape[-3] % (r * r):
+        raise RuntimeError(f"pixel_shuffle expects its input's 'channel' dimension to be divisible by the "
+                           f"square of upscale_factor, but input.size(-3)={x.shape[-3] if x.dim() >= 3 else None} "
+                           f"is not divisible by {r * r}")
+    *lead, c, h, w = x.shape
+    oc = c // (r * r)
+    y = x.reshape(-1, oc, r, r, h, w).permute(0, 1, 4, 2, 5, 3)
+    return y.reshape(*lead, oc, h * r, w * r)
+
+
+def pixel_unshuffle(input: Tensor, downscale_factor: int) -> Tensor:
+    """(*, C, H * r, W * r) -> (*, C * r^2, H, W)."""
+    x, r = _require_tensor("input", input), int(downscale_factor)
+    if x.dim() < 3 or x.shape[-2] % r or x.shape[-1] % r:
+        raise RuntimeError(f"pixel_unshuffle expects height and width divisible by downscale_factor={r}, "
+                           f"got shape {tuple(x.shape)}")
+    *lead, c, h, w = x.shape
+    y = x.reshape(-1, c, h // r, r, w // r, r).permute(0, 1, 3, 5, 2, 4)
+    return y.reshape(*lead, c * r * r, h // r, w // r)
 
 
 def tanh(input: Tensor) -> Tensor:

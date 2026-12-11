@@ -77,7 +77,45 @@ pub const LINEAR_BACKWARD: Kernel = Kernel {
     local_size: [16, 16, 1],
 };
 
-pub const ALL: &[Kernel] = &[RELU, RELU_BACKWARD, LINEAR, GEMV, LINEAR_BACKWARD];
+/// Direct 2-D convolution (g2-conv2d.glsl). Bindings: x, w, bias, out.
+/// Push: {N, C, H, W, K, OH, OW, KH, KW, SH, SW, PH, PW, DH, DW, G,
+/// has_bias}, shared by the two below. One invocation per output element.
+pub const CONV2D: Kernel = Kernel {
+    shader: "g2-conv2d",
+    bindings: 4,
+    push_words: 17,
+    local_size: [256, 1, 1],
+};
+
+/// Convolution input gradient, and conv_transpose2d's forward
+/// (g2-conv2d-dgrad.glsl). Bindings: gy, w, bias, dx. One invocation per
+/// input element.
+pub const CONV2D_DGRAD: Kernel = Kernel {
+    shader: "g2-conv2d-dgrad",
+    bindings: 4,
+    push_words: 17,
+    local_size: [256, 1, 1],
+};
+
+/// Convolution weight gradient (g2-conv2d-wgrad.glsl). Bindings: x, gy, dw.
+/// One workgroup of 64 per weight element, launched flat.
+pub const CONV2D_WGRAD: Kernel = Kernel {
+    shader: "g2-conv2d-wgrad",
+    bindings: 3,
+    push_words: 17,
+    local_size: [64, 1, 1],
+};
+
+pub const ALL: &[Kernel] = &[
+    RELU,
+    RELU_BACKWARD,
+    LINEAR,
+    GEMV,
+    LINEAR_BACKWARD,
+    CONV2D,
+    CONV2D_DGRAD,
+    CONV2D_WGRAD,
+];
 
 /// Block-sparse attention forward (g2-flash-fwd.glsl). Bindings: q, k, v,
 /// bits, kv_count, kv_list, out, lse. Push: {B, H, L, S, D, Dv, scale, mb,

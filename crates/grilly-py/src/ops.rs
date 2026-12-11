@@ -4,7 +4,7 @@
 use grilly_core::fusion::{Graph, Node};
 use grilly_core::generic::{Binary, IntBinary, Reduce, Unary};
 use grilly_core::{DType, Tensor};
-use grilly_torch::{attention, math, shape};
+use grilly_torch::{attention, conv, math, shape};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyTuple;
@@ -139,6 +139,62 @@ fn layer_norm(
     );
     run(py, move || {
         math::layer_norm(&x, normalized, w.as_ref(), b.as_ref(), eps)
+    })
+}
+
+#[pyfunction]
+#[pyo3(signature = (x, weight, bias, stride, padding, dilation, groups))]
+#[allow(clippy::too_many_arguments)]
+fn conv2d(
+    py: Python<'_>,
+    x: &PyTensor,
+    weight: &PyTensor,
+    bias: Option<&PyTensor>,
+    stride: Vec<usize>,
+    padding: Vec<usize>,
+    dilation: Vec<usize>,
+    groups: usize,
+) -> PyResult<PyTensor> {
+    let (x, w, b) = (
+        x.inner.clone(),
+        weight.inner.clone(),
+        bias.map(|t| t.inner.clone()),
+    );
+    run(py, move || {
+        conv::conv2d(&x, &w, b.as_ref(), &stride, &padding, &dilation, groups)
+    })
+}
+
+#[pyfunction]
+#[pyo3(signature = (x, weight, bias, stride, padding, output_padding, groups, dilation))]
+#[allow(clippy::too_many_arguments)]
+fn conv_transpose2d(
+    py: Python<'_>,
+    x: &PyTensor,
+    weight: &PyTensor,
+    bias: Option<&PyTensor>,
+    stride: Vec<usize>,
+    padding: Vec<usize>,
+    output_padding: Vec<usize>,
+    groups: usize,
+    dilation: Vec<usize>,
+) -> PyResult<PyTensor> {
+    let (x, w, b) = (
+        x.inner.clone(),
+        weight.inner.clone(),
+        bias.map(|t| t.inner.clone()),
+    );
+    run(py, move || {
+        conv::conv_transpose2d(
+            &x,
+            &w,
+            b.as_ref(),
+            &stride,
+            &padding,
+            &output_padding,
+            groups,
+            &dilation,
+        )
     })
 }
 
@@ -739,6 +795,8 @@ fn deterministic() -> bool {
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(gather, m)?)?;
     m.add_function(wrap_pyfunction!(rms_norm, m)?)?;
+    m.add_function(wrap_pyfunction!(conv2d, m)?)?;
+    m.add_function(wrap_pyfunction!(conv_transpose2d, m)?)?;
     m.add_function(wrap_pyfunction!(add_rms_norm, m)?)?;
     m.add_function(wrap_pyfunction!(index_select, m)?)?;
     m.add_function(wrap_pyfunction!(index_tensor, m)?)?;
