@@ -114,6 +114,7 @@ name = "grilly-video"
 version = "0.1.0"
 dependencies = [
  "grilly-core",
+ "grilly-infer",
  "grilly-torch",
 ]
 

@@ -175,33 +175,51 @@ pub struct Epilogue<'a> {
     pub negative_slope: Option<f32>,
 }
 
-/// A tile of the tiled kernels: 64 written pixels by `channels` written
+/// A tile of the tiled kernels: written pixels by `channels` written
 /// channels. A layer takes the narrowest tile that holds one group's
 /// channels, so its tiles are not mostly padding; a narrower tile is a
-/// smaller workgroup doing the same work per invocation.
+/// smaller workgroup. The forward and transposed kernels tile pixels
+/// differently (`pixels` and `transposed_pixels`).
 struct Tile {
     channels: usize,
+    pixels: usize,
     forward: Kernel,
+    /// The same tile with 64 pixels, for layers with too few tiles of
+    /// `pixels` to fill the GPU.
+    narrow: Option<Kernel>,
+    transposed_pixels: usize,
     transposed: Kernel,
 }
 
-/// Pixels in every tile.
-const TILE_PIXELS: usize = 64;
+/// Pixels in a narrow forward tile.
+const NARROW_PIXELS: usize = 64;
+/// Below this many workgroups a layer takes narrow tiles: the GPU has 40
+/// compute units, and each wants a few workgroups to hide its waits.
+const MIN_WIDE_GROUPS: usize = 160;
 
 const TILES: [Tile; 3] = [
     Tile {
         channels: 16,
+        pixels: 64,
         forward: kernels::CONV2D_TILED_K16,
+        narrow: None,
+        transposed_pixels: 64,
         transposed: kernels::CONV2D_DGRAD_TILED_K16,
     },
     Tile {
         channels: 32,
+        pixels: 128,
         forward: kernels::CONV2D_TILED_K32,
+        narrow: Some(kernels::CONV2D_TILED_K32N),
+        transposed_pixels: 64,
         transposed: kernels::CONV2D_DGRAD_TILED_K32,
     },
     Tile {
         channels: 64,
+        pixels: 128,
         forward: kernels::CONV2D_TILED,
+        narrow: Some(kernels::CONV2D_TILED_K64N),
+        transposed_pixels: 64,
         transposed: kernels::CONV2D_DGRAD_TILED,
     },
 ];
@@ -223,10 +241,20 @@ const MIN_CHANNELS: usize = 4;
 /// The tiled launch for `pixels` written pixels and `per_group` written
 /// channels per group: the tile and its workgroup counts, or None when
 /// the counts exceed a launch.
-fn tiling(pixels: usize, per_group: usize, groups: usize) -> Option<(&'static Tile, [u32; 2])> {
+fn tiling(
+    pixels: usize,
+    per_group: usize,
+    groups: usize,
+    transposed: bool,
+) -> Option<(&'static Tile, [u32; 2])> {
     let tile = tile_for(per_group);
+    let tile_pixels = if transposed {
+        tile.transposed_pixels
+    } else {
+        tile.pixels
+    };
     let (px, ch) = (
-        pixels.div_ceil(TILE_PIXELS),
+        pixels.div_ceil(tile_pixels),
         per_group.div_ceil(tile.channels) * groups,
     );
     (px > 0 && ch > 0 && px <= MAX_GROUPS && ch <= MAX_GROUPS)
@@ -271,17 +299,25 @@ fn forward_raw(
 
     let (pixels, kg) = (g.n * g.oh * g.ow, g.k / g.groups);
     let terms = g.c / g.groups * g.kh * g.kw;
-    let plan = tiling(pixels, kg, g.groups);
-    let pays = kg >= MIN_CHANNELS && terms >= MIN_TERMS && plan.is_some() && pixels >= TILE_PIXELS;
+    let plan = tiling(pixels, kg, g.groups, false);
+    let pays = kg >= MIN_CHANNELS
+        && terms >= MIN_TERMS
+        && plan.is_some_and(|(tile, _)| pixels >= tile.pixels);
     let tiled = choose(algo, plan.is_some(), pays, "conv2d")?;
     if out.numel() == 0 {
         return Ok(out);
     }
     match plan {
         Some((tile, [px, ch])) if tiled => {
-            let local = tile.forward.local_size;
-            tile.forward
-                .launch(x.device(), &args, [px * local[0], ch * local[1], 1], &push)?;
+            // a layer too small for wide tiles to fill the GPU takes narrow ones
+            let (kernel, px) = match tile.narrow {
+                Some(narrow) if (px as usize) * (ch as usize) < MIN_WIDE_GROUPS => {
+                    (narrow, pixels.div_ceil(NARROW_PIXELS) as u32)
+                }
+                _ => (tile.forward, px),
+            };
+            let local = kernel.local_size;
+            kernel.launch(x.device(), &args, [px * local[0], ch * local[1], 1], &push)?;
         }
         _ => kernels::CONV2D.launch_flat(x.device(), &args, out.numel(), &push)?,
     }
@@ -310,10 +346,12 @@ fn dgrad_raw(
     let (cg, kg) = (g.c / g.groups, g.k / g.groups);
     let class = |d: usize, size: usize, r: usize| (size + g.stride[d] - 1 - r) / g.stride[d];
     let largest = g.n * class(0, g.h, 0) * class(1, g.w, 0);
-    let plan = tiling(largest, cg, g.groups);
+    let plan = tiling(largest, cg, g.groups, true);
     let terms = kg * g.kh.div_ceil(g.stride[0]) * g.kw.div_ceil(g.stride[1]);
     let unit_dilation = g.dilation == [1, 1];
-    let pays = cg >= MIN_CHANNELS && terms >= MIN_TERMS && plan.is_some() && largest >= TILE_PIXELS;
+    let pays = cg >= MIN_CHANNELS
+        && terms >= MIN_TERMS
+        && plan.is_some_and(|(tile, _)| largest >= tile.transposed_pixels);
     let tiled = choose(
         algo,
         unit_dilation && plan.is_some(),
@@ -331,7 +369,7 @@ fn dgrad_raw(
     for py in 0..g.stride[0].min(g.h) {
         for px in 0..g.stride[1].min(g.w) {
             let pixels = g.n * class(0, g.h, py) * class(1, g.w, px);
-            let tiles = pixels.div_ceil(TILE_PIXELS) as u32;
+            let tiles = pixels.div_ceil(tile.transposed_pixels) as u32;
             let channels = (cg.div_ceil(tile.channels) * g.groups) as u32;
             let mut class_push = push.clone();
             class_push.extend([py as u32, px as u32]);

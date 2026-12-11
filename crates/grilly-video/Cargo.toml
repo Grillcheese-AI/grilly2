@@ -8,3 +8,7 @@ license.workspace = true
 [dependencies]
 grilly-core = { path = "../grilly-core" }
 grilly-torch = { path = "../grilly-torch" }
+
+[dev-dependencies]
+# the stage-by-stage RIFE measurement reads the weights with it
+grilly-infer = { path = "../grilly-infer" }

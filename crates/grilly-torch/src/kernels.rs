@@ -100,14 +100,19 @@ const fn conv2d_tiled(shader: &'static str, channels: u32) -> Kernel {
 }
 
 /// [`CONV2D`] as an implicit GEMM (g2-conv2d-tiled.inc): the same
-/// bindings, push block and result. One workgroup per tile of 64 output
+/// bindings, push block and result. One workgroup per tile of 128 output
 /// pixels by 64 output channels; workgroups x = pixel tiles, y = groups *
 /// channel tiles.
 pub const CONV2D_TILED: Kernel = conv2d_tiled("g2-conv2d-tiled", 64);
-/// [`CONV2D_TILED`] in tiles 32 channels wide.
+/// [`CONV2D_TILED`] in tiles 128 pixels by 32 channels.
 pub const CONV2D_TILED_K32: Kernel = conv2d_tiled("g2-conv2d-tiled-k32", 32);
-/// [`CONV2D_TILED`] in tiles 16 channels wide.
+/// [`CONV2D_TILED`] in tiles 64 pixels by 16 channels.
 pub const CONV2D_TILED_K16: Kernel = conv2d_tiled("g2-conv2d-tiled-k16", 16);
+/// [`CONV2D_TILED`] in tiles 64 pixels by 64 channels: twice the
+/// workgroups, for layers too small to fill the GPU with 128-pixel tiles.
+pub const CONV2D_TILED_K64N: Kernel = conv2d_tiled("g2-conv2d-tiled-k64n", 64);
+/// [`CONV2D_TILED_K64N`] for 32-channel tiles.
+pub const CONV2D_TILED_K32N: Kernel = conv2d_tiled("g2-conv2d-tiled-k32n", 32);
 
 /// Convolution input gradient, and conv_transpose2d's forward
 /// (g2-conv2d-dgrad.glsl). Bindings: gy, w, bias, dx. Push: [`CONV2D`]'s
@@ -180,6 +185,8 @@ pub const ALL: &[Kernel] = &[
     CONV2D_TILED,
     CONV2D_TILED_K32,
     CONV2D_TILED_K16,
+    CONV2D_TILED_K64N,
+    CONV2D_TILED_K32N,
     CONV2D_DGRAD,
     CONV2D_DGRAD_TILED,
     CONV2D_DGRAD_TILED_K32,

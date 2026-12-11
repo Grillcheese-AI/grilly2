@@ -535,3 +535,143 @@ impl Model {
         })
     }
 }
+
+#[cfg(test)]
+mod profile {
+    //! Not a test: where a frame's time goes, stage by stage.
+    //! `cargo test --release -p grilly-video rife_stages -- --ignored --nocapture`
+    //! Needs the converted weights (GRILLY_RIFE_WEIGHTS or the default cache)
+    //! and an idle GPU.
+    use super::*;
+    use std::time::Instant;
+
+    fn weights() -> std::path::PathBuf {
+        if let Some(p) = std::env::var_os("GRILLY_RIFE_WEIGHTS") {
+            return p.into();
+        }
+        let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"));
+        std::path::PathBuf::from(home.unwrap_or_default())
+            .join(".cache/grilly/rife/rife-v4.26.safetensors")
+    }
+
+    #[test]
+    #[ignore = "a measurement; needs the weights and an idle GPU"]
+    fn rife_stages() {
+        let device = Device::default_device().unwrap();
+        let file =
+            grilly_infer::safetensors::SafeTensorsFile::open(weights()).expect("RIFE weights");
+        let names = file.keys();
+        let get = |name: &str| -> Result<Tensor> {
+            // the authors' names, or blocks.N. for blockN.
+            let other = name
+                .strip_prefix("block")
+                .and_then(|rest| rest.split_once('.'))
+                .map(|(index, rest)| format!("blocks.{index}.{rest}"));
+            let stored = match other {
+                Some(other) if !names.iter().any(|n| n == name) => other,
+                _ => name.to_string(),
+            };
+            file.tensor(&device, &stored)
+                .map_err(|e| Error::Invalid(format!("{name}: {e}")))
+        };
+        let model = Model::load(get).unwrap();
+        let (h, w, scale) = (1088usize, 1920usize, 1.0f64);
+        let frame = |seed: u32| {
+            let mut x = seed.wrapping_mul(2654435761).wrapping_add(7);
+            let v: Vec<f32> = (0..3 * h * w)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 17;
+                    x ^= x << 5;
+                    (x >> 8) as f32 / (1u32 << 24) as f32
+                })
+                .collect();
+            Tensor::from_slice(&device, &v, &[1, 3, h, w]).unwrap()
+        };
+        let sync = || device.synchronize().unwrap();
+        let (a, b) = (
+            model.prepare(frame(1)).unwrap(),
+            model.prepare(frame(2)).unwrap(),
+        );
+        model.interpolate(&a, &b, 0.5, scale, h, w).unwrap();
+        sync();
+
+        let mut times: Vec<(String, f64)> = Vec::new();
+        let reps = 5;
+        for rep in 0..reps {
+            let _ng = autograd::no_grad();
+            let mut add = |name: String, t: Instant| {
+                sync();
+                let ms = t.elapsed().as_secs_f64() * 1e3;
+                if let Some(e) = times.iter_mut().find(|(n, _)| *n == name) {
+                    e.1 += ms / reps as f64;
+                } else {
+                    times.push((name, ms / reps as f64));
+                }
+                let _ = rep;
+            };
+            let t = Instant::now();
+            model.encode(&a.frame).unwrap();
+            add("encoder (once per new frame)".into(), t);
+            model
+                .with_grid(&device, h, w, |grid| {
+                    let src = Sources {
+                        img0: &a.frame,
+                        img1: &b.frame,
+                        feat0: &a.features,
+                        feat1: &b.features,
+                        base_x: &grid.base_x,
+                        base_y: &grid.base_y,
+                        per_pixel: grid.per_pixel,
+                    };
+                    let mut state: Option<Tensor> = None;
+                    for (i, (block, bs)) in model.blocks.iter().zip(BLOCK_SCALES).enumerate() {
+                        let s = bs / scale;
+                        let (hs, ws) = (
+                            (h as f64 * (1.0 / s)).floor() as usize,
+                            (w as f64 * (1.0 / s)).floor() as usize,
+                        );
+                        let t = Instant::now();
+                        let mut x = assemble(&src, state.as_ref(), hs, ws, s, 0.5)?;
+                        add(format!("block{i} assemble"), t);
+                        for (j, conv) in block.conv0.iter().enumerate() {
+                            let t = Instant::now();
+                            x = conv.run(&x, None, None)?;
+                            add(format!("block{i} conv0.{j} -> {:?}", x.shape()), t);
+                        }
+                        let t = Instant::now();
+                        for (conv, beta) in &block.residual {
+                            x = conv.run(&x, Some(beta), Some(&x))?;
+                        }
+                        add(format!("block{i} 8 residual convs at {:?}", x.shape()), t);
+                        let t = Instant::now();
+                        let raw = conv_transpose2d(
+                            &x,
+                            &block.last.0,
+                            Some(&block.last.1),
+                            &[2],
+                            &[1],
+                            &[0],
+                            1,
+                            &[1],
+                        )?;
+                        add(format!("block{i} transpose -> {:?}", raw.shape()), t);
+                        let t = Instant::now();
+                        state = Some(update(&raw, state.as_ref(), h, w, s)?);
+                        add(format!("block{i} update"), t);
+                    }
+                    let t = Instant::now();
+                    blend(&src, state.as_ref().unwrap(), h, w, 0.0)?;
+                    add("blend".into(), t);
+                    Ok(())
+                })
+                .unwrap();
+        }
+        let total: f64 = times.iter().skip(1).map(|(_, ms)| ms).sum();
+        println!("{w}x{h} at scale {scale}, stage by stage (synchronised after each):");
+        for (name, ms) in &times {
+            println!("  {ms:6.2} ms  {name}");
+        }
+        println!("  {total:6.2} ms  per generated frame, without the encoder");
+    }
+}
