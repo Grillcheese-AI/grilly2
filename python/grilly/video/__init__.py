@@ -41,7 +41,7 @@ __all__ = [
     "yuv420_to_rgb", "nv12_to_rgb", "p010_to_rgb",
     "rgb_to_yuv420", "rgb_to_nv12", "rgb_to_p010",
     "FrameRing", "decode", "encode",
-    "motion", "interpolate", "FrameGenerator", "generate",
+    "motion", "interpolate", "FrameGenerator", "generate", "rife",
 ]
 
 _SAMPLE = {"nv12": _np.uint8, "p010": _np.uint16}
@@ -238,6 +238,14 @@ def _frame(t, what: str) -> Tensor:
     return (t if t.dtype == _g.float32 else t.float()).detach().contiguous()
 
 
+def _frames(t, what: str) -> Tensor:
+    """A (3, H, W) frame or an (N, 3, H, W) batch of them, as float32."""
+    t = _require_tensor(what, t)
+    if t.dim() not in (3, 4) or t.shape[-3] != 3:
+        raise ValueError(f"{what}: expected a (3, H, W) frame or an (N, 3, H, W) batch, got shape {tuple(t.shape)}")
+    return (t if t.dtype == _g.float32 else t.float()).detach().contiguous()
+
+
 def motion(a: Tensor, b: Tensor, *, block: int = 16, radius: int = 24) -> tuple[Tensor, Tensor]:
     """The motion between frames ``a`` and ``b``, by block matching.
 
@@ -253,16 +261,46 @@ def motion(a: Tensor, b: Tensor, *, block: int = 16, radius: int = 24) -> tuple[
     return Tensor._wrap(v), Tensor._wrap(c)
 
 
-def interpolate(a: Tensor, b: Tensor, t: float = 0.5, *, vectors: Tensor | None = None,
-                block: int = 16, radius: int = 24, occlusion: float = 0.3) -> Tensor:
+_METHODS = ("motion", "rife")
+_rife_model = None
+
+
+def _model(method: str, model):
+    """The network for ``method="rife"``: ``model``, or the default weights,
+    loaded once."""
+    global _rife_model
+    if method not in _METHODS:
+        raise ValueError(f"method must be one of {_METHODS}, got {method!r}")
+    if method == "motion":
+        if model is not None:
+            raise ValueError("model is only used with method='rife'")
+        return None
+    if model is None:
+        if _rife_model is None:
+            _rife_model = rife.load()
+        model = _rife_model
+    return model
+
+
+def interpolate(a: Tensor, b: Tensor, t: float = 0.5, *, method: str = "motion", model=None,
+                vectors: Tensor | None = None, block: int = 16, radius: int = 24,
+                occlusion: float = 0.3) -> Tensor:
     """The frame at time ``t`` between ``a`` (0) and ``b`` (1).
 
-    Both frames are warped along the motion (from :func:`motion`, or
-    ``vectors`` if given) and blended. Where the warped frames disagree by
-    more than ``occlusion`` (summed over RGB), the pixel is hidden in one
-    of them and takes the frame nearer in time. Pass ``vectors`` to make
-    several frames between one pair (``t`` = 1/3, 2/3) with one search.
+    ``method="motion"`` (the default) is block matching. Both frames are
+    warped along the motion (from :func:`motion`, or ``vectors`` if given)
+    and blended. Where the warped frames disagree by more than
+    ``occlusion`` (summed over RGB), the pixel is hidden in one of them and
+    takes the frame nearer in time. Pass ``vectors`` to make several frames
+    between one pair (``t`` = 1/3, 2/3) with one search.
+
+    ``method="rife"`` is the learned network (:mod:`grilly.video.rife`):
+    slower, and much better on anything block matching does badly. It uses
+    ``model`` (from ``video.rife.load``) or the default weights.
     """
+    model = _model(method, model)
+    if model is not None:
+        return model(a, b, t)
     a, b = _frame(a, "a"), _frame(b, "b")
     if vectors is None:
         vectors, _ = motion(a, b, block=block, radius=radius)
@@ -283,12 +321,15 @@ class FrameGenerator:
     Each pushed frame releases the previous one, followed by ``factor - 1``
     frames generated between it and the new one. The motion search runs
     once per pair. A frame of a different size starts over, as at a cut.
+    ``method`` and ``model`` are :func:`interpolate`'s.
     """
 
-    def __init__(self, factor: int = 2, *, block: int = 16, radius: int = 24, occlusion: float = 0.3):
+    def __init__(self, factor: int = 2, *, method: str = "motion", model=None, block: int = 16,
+                 radius: int = 24, occlusion: float = 0.3):
         if factor < 1:
             raise ValueError(f"factor must be at least 1, got {factor}")
         self.factor, self.block, self.radius, self.occlusion = factor, block, radius, occlusion
+        self.method, self.model = method, _model(method, model)
         self._prev: Tensor | None = None
 
     def push(self, frame: Tensor) -> list[Tensor]:
@@ -299,7 +340,9 @@ class FrameGenerator:
         if tuple(prev.shape) != tuple(frame.shape):
             return [prev]
         out = [prev]
-        if self.factor > 1:
+        if self.factor > 1 and self.model is not None:
+            out.extend(self.model(prev, frame, k / self.factor) for k in range(1, self.factor))
+        elif self.factor > 1:
             vectors, _ = motion(prev, frame, block=self.block, radius=self.radius)
             for k in range(1, self.factor):
                 out.append(interpolate(prev, frame, k / self.factor, vectors=vectors,
@@ -317,3 +360,6 @@ def generate(frames, factor: int = 2, **kwargs):
     for frame in frames:
         yield from gen.push(frame)
     yield from gen.flush()
+
+
+from . import rife  # noqa: E402  (after the helpers it uses)
