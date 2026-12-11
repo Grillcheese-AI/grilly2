@@ -90,13 +90,15 @@ shown. On an RX 6750 XT, for a 3.9 MB frame (1282×752):
 | step | time |
 |---|---:|
 | read the captured texture back from Direct3D | 0.8 ms |
-| upload to grilly | 1.2 ms |
-| read the generated frame back | 1.6 ms |
+| upload to grilly, convert both ways, read the result back | 1.5 ms |
 | copy for the presenter | 0.7 ms |
 
-At 1920×1080 the upload and read-back are 2.8 and 4.2 ms. That is not
-the PCIe link, which carries ten times as much; it is the copies through
-system memory and the wait each crossing forces. A shared texture
+At 1920×1080 the middle row is 3.3 ms. The upload goes to host-visible
+write-combined memory and the result is written to host-visible cached
+memory, which is a fifth faster than staging both through VRAM (1.9 and
+4.1 ms). None of this is the PCIe link, which carries ten times as much;
+it is the copies through system memory and the wait each crossing
+forces. A shared texture
 between Direct3D and Vulkan (stage 3 in [video.md](video.md)) removes
 all of it, and is what this version leaves to do.
 

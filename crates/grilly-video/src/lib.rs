@@ -17,7 +17,7 @@
 //! round-trip, but it is not a resampling filter. A model that cares about
 //! chroma siting should take the planes itself.
 
-use grilly_core::{Arg, DType, Error, Kernel, Result, Tensor};
+use grilly_core::{Arg, DType, Error, Kernel, MemClass, Result, Tensor};
 
 pub mod framegen;
 pub mod rife;
@@ -311,6 +311,13 @@ pub fn bgra_to_rgb(
 /// (`height`, `width`) int32 tensor, one word per pixel (B in the low
 /// byte, alpha 255). Values are clamped to [0, 1].
 pub fn rgb_to_bgra(rgb: &Tensor, width: usize, height: usize) -> Result<Tensor> {
+    rgb_to_bgra_in(rgb, width, height, MemClass::Device)
+}
+
+/// [`rgb_to_bgra`] into memory of class `mem`. A frame that is only going
+/// to be read back wants [`MemClass::Readback`]: the kernel writes where
+/// the host can read, and the read-back is one copy instead of two.
+pub fn rgb_to_bgra_in(rgb: &Tensor, width: usize, height: usize, mem: MemClass) -> Result<Tensor> {
     let s = rgb.shape();
     if rgb.dtype() != DType::F32 || s.len() != 3 || s[0] != 3 {
         return Err(Error::Shape(format!(
@@ -325,7 +332,7 @@ pub fn rgb_to_bgra(rgb: &Tensor, width: usize, height: usize) -> Result<Tensor> 
         )));
     }
     dim(rgb.numel(), "rgb_to_bgra: input elements")?;
-    let out = Tensor::empty_typed(rgb.device(), &[height, width], DType::I32)?;
+    let out = Tensor::empty_in(rgb.device(), &[height, width], DType::I32, mem)?;
     RGB_TO_BGRA.launch_flat(
         rgb.device(),
         &[Arg::Tensor(rgb), Arg::Tensor(&out)],

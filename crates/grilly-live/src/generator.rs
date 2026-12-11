@@ -12,9 +12,9 @@
 
 use std::path::Path;
 
-use grilly_core::{DType, Device, Error, Result, Tensor};
+use grilly_core::{DType, Device, Error, MemClass, Result, Tensor};
 use grilly_infer::safetensors::SafeTensorsFile;
-use grilly_video::{bgra_to_rgb, framegen, rgb_to_bgra, rife};
+use grilly_video::{bgra_to_rgb, framegen, rgb_to_bgra_in, rife};
 
 /// How in-between frames are made.
 pub enum Method {
@@ -153,7 +153,17 @@ impl Generator {
             width.next_multiple_of(multiple),
             height.next_multiple_of(multiple),
         );
-        let words = Tensor::from_bytes(&self.device, bytes, &[height, pitch / 4], DType::I32)?;
+        // host-visible memory for the two crossings: the captured frame is
+        // written where the GPU can read it, and generated frames are
+        // written where the host can read them, with no staging copy
+        // between (measured: a fifth off the round trip)
+        let words = Tensor::from_bytes_in(
+            &self.device,
+            bytes,
+            &[height, pitch / 4],
+            DType::I32,
+            MemClass::Upload,
+        )?;
         let rgb = bgra_to_rgb(&words, width, height, pitch / 4, pw, ph)?;
         let prepared = match &self.method {
             Method::Rife { model, .. } => Some(model.prepare(rgb.reshape(&[1, 3, ph, pw])?)?),
@@ -193,7 +203,7 @@ impl Generator {
                 for t in times {
                     let rgb =
                         framegen::interpolate(&a.rgb, &b.rgb, &vectors, t, *block, *occlusion)?;
-                    frames.push(rgb_to_bgra(&rgb, w, h)?);
+                    frames.push(rgb_to_bgra_in(&rgb, w, h, MemClass::Readback)?);
                 }
             }
             Method::Rife { model, scale } => {
@@ -203,7 +213,12 @@ impl Generator {
                 );
                 for t in times {
                     let rgb = model.interpolate(pa, pb, t, *scale, h, w)?;
-                    frames.push(rgb_to_bgra(&rgb.reshape(&[3, h, w])?, w, h)?);
+                    frames.push(rgb_to_bgra_in(
+                        &rgb.reshape(&[3, h, w])?,
+                        w,
+                        h,
+                        MemClass::Readback,
+                    )?);
                 }
             }
         }
@@ -279,6 +294,49 @@ mod tests {
         assert!(g.push(first).unwrap().is_empty());
         assert!(g.push(second).unwrap().is_empty());
         assert_eq!(g.push(second).unwrap().len(), 1);
+    }
+
+    /// Not a test: prints what the bridge costs for each memory class.
+    /// `cargo test --release -p grilly-live -- --ignored --nocapture bridge_timing`
+    #[test]
+    #[ignore = "a measurement; needs an idle GPU"]
+    fn bridge_timing() {
+        use std::time::Instant;
+
+        let device = Device::default_device().expect("a GPU");
+        for (w, h) in [(1282usize, 752usize), (1602, 932), (1920, 1080)] {
+            let bytes = frame(w, h, w * 4, 3);
+            for (up, down) in [
+                (MemClass::Device, MemClass::Device),
+                (MemClass::Upload, MemClass::Device),
+                (MemClass::Device, MemClass::Readback),
+                (MemClass::Upload, MemClass::Readback),
+            ] {
+                let mut times = Vec::new();
+                let mut out = Vec::new();
+                for _ in 0..40 {
+                    let start = Instant::now();
+                    let words =
+                        Tensor::from_bytes_in(&device, &bytes, &[h, w], DType::I32, up).unwrap();
+                    let rgb = bgra_to_rgb(&words, w, h, w, w, h).unwrap();
+                    out = rgb_to_bgra_in(&rgb, w, h, down)
+                        .unwrap()
+                        .to_bytes()
+                        .unwrap();
+                    times.push(start.elapsed().as_secs_f64() * 1e3);
+                }
+                assert_eq!(out.len(), bytes.len());
+                assert!(out
+                    .chunks(4)
+                    .zip(bytes.chunks(4))
+                    .all(|(a, b)| a[..3] == b[..3]));
+                times.sort_by(|a, b| a.total_cmp(b));
+                println!(
+                    "{w}x{h}: upload to {up:?}, read back from {down:?}: {:.2} ms (median of 40)",
+                    times[20]
+                );
+            }
+        }
     }
 
     #[test]

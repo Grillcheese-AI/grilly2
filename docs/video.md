@@ -254,7 +254,9 @@ host memory, the plan has five parts:
    `ID3D11Fence::CreateSharedHandle`).
 2. **Import into Vulkan.** grilly-sys imports the texture through
    `VK_KHR_external_memory_win32` (`VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_TEXTURE_BIT`),
-   with a dedicated allocation (`VkMemoryDedicatedAllocateInfo`). It
+   with a dedicated allocation (`VkMemoryDedicatedAllocateInfo`), after
+   asking `vkGetPhysicalDeviceImageFormatProperties2` whether the format
+   is importable from that handle type at all. It
    imports the fence as a timeline semaphore through
    `VK_KHR_external_semaphore_win32`.
 3. **Synchronise each frame.** Per frame, D3D11 copies the frame into the
