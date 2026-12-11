@@ -26,6 +26,7 @@ extern "C" {
 
 typedef struct gc_ctx gc_ctx;
 typedef uint64_t gc_buf; /* 0 is never a valid handle */
+typedef uint64_t gc_img; /* a shared texture; 0 is never a valid handle */
 
 #define GC_OK 0
 #define GC_ERR 1
@@ -121,6 +122,41 @@ int32_t gc_copy(gc_ctx* ctx, gc_buf src, uint64_t src_offset, gc_buf dst,
 /* Fill `bytes` at `offset` with the 32-bit pattern `word`; both multiples of 4. */
 int32_t gc_fill(gc_ctx* ctx, gc_buf dst, uint64_t offset, uint64_t bytes, uint32_t word);
 int32_t gc_submit(gc_ctx* ctx);
+
+/* Shared textures: a Direct3D 11 texture used from here without a copy
+ * through system memory (Windows).
+ *
+ * The texture is BGRA8, created by the caller with
+ * D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX,
+ * and imported from the NT handle IDXGIResource1::CreateSharedHandle gave
+ * (the handle stays the caller's to close). Kernels read buffers, not
+ * images, so the only operations are whole-image copies to and from a
+ * buffer, recorded into the open batch like gc_copy.
+ *
+ * Both sides own the texture in turn through its keyed mutex. Each copy
+ * names the key this side acquires the mutex with and the key it releases
+ * it with; the batch carrying the copy acquires when it is submitted
+ * (waiting up to five seconds for the other side) and releases when it has
+ * run. One pair of keys per image per batch. */
+
+/* Whether this device can import Direct3D 11 textures. */
+int32_t gc_d3d11_supported(gc_ctx* ctx, uint32_t* out);
+int32_t gc_image_import_d3d11(gc_ctx* ctx, void* nt_handle, uint32_t width, uint32_t height,
+                              gc_img* out);
+/* Refused while a batch is open. */
+int32_t gc_image_release(gc_ctx* ctx, gc_img img);
+/* Record the image's one transition out of the undefined layout. Required
+   once, before the first copy and before the texture holds anything worth
+   keeping: the transition may discard its contents. */
+int32_t gc_image_prepare(gc_ctx* ctx, gc_img img, uint64_t acquire_key, uint64_t release_key);
+/* Record a copy of the whole image into `dst` at `dst_offset`: width * height
+   * 4 bytes, rows tight, B in each pixel's lowest byte. */
+int32_t gc_image_to_buffer(gc_ctx* ctx, gc_img img, gc_buf dst, uint64_t dst_offset,
+                           uint64_t acquire_key, uint64_t release_key);
+/* Record a copy of width * height * 4 bytes of `src` at `src_offset` over
+   the whole image. */
+int32_t gc_buffer_to_image(gc_ctx* ctx, gc_buf src, uint64_t src_offset, gc_img img,
+                           uint64_t acquire_key, uint64_t release_key);
 int32_t gc_submit_stats_get(gc_ctx* ctx, gc_submit_stats* out);
 /* Start persistent_peak again from what is alive now, to measure one phase. */
 int32_t gc_persistent_peak_reset(gc_ctx* ctx);

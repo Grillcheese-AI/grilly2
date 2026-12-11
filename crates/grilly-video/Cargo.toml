@@ -1,0 +1,14 @@
+[package]
+name = "grilly-video"
+version = "0.1.0"
+description = "Video frames on the GPU: decoder and screen formats to and from RGB tensors, and frame generation"
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+grilly-core = { path = "../grilly-core" }
+grilly-torch = { path = "../grilly-torch" }
+
+[dev-dependencies]
+# the stage-by-stage RIFE measurement reads the weights with it
+grilly-infer = { path = "../grilly-infer" }

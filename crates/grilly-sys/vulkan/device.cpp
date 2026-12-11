@@ -32,6 +32,10 @@ static const char* kDesiredExtensions[] = {
     "VK_EXT_memory_priority",
     "VK_EXT_pageable_device_local_memory",
     "VK_EXT_memory_budget",
+    // Windows: import a Direct3D 11 texture as an image, and hold its keyed
+    // mutex while a batch runs (gc_image_import_d3d11). Absent elsewhere.
+    "VK_KHR_external_memory_win32",
+    "VK_KHR_win32_keyed_mutex",
 };
 static constexpr size_t kNumDesiredExtensions =
     sizeof(kDesiredExtensions) / sizeof(kDesiredExtensions[0]);
