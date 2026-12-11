@@ -14,6 +14,11 @@ it is the same autograd call with ``|a|`` and ``|b|`` in place of ``a`` and
 print the worst ratio to it, so a regression shows as a ratio, not as a
 missed epsilon.
 
+**The tiled forward kernel against the direct one: bit-exact, case (a).**
+Both sum each output over the same taps in the same order with one fma a
+term. The tiled kernel multiplies a padding tap by zero where the direct
+one skips it, which changes nothing. So ``to_bits`` must agree.
+
 **pixel_shuffle / pixel_unshuffle: bit-exact.** They move data and compute
 nothing.
 
@@ -150,6 +155,34 @@ def test_conv_transpose2d_forward_and_backward(case):
         _check("db", gb.grad.numpy(), db.grad, torch.from_numpy(np.abs(gy).sum(axis=(0, 2, 3))),
                n * y.shape[2] * y.shape[3], worst)
     print(case, {k: f"{v:.3f}" for k, v in worst.items()})
+
+
+TILED_CASES = [
+    ((1, 16, 20, 24), 16, (3, 3), 1, 1, 1, 1, True),
+    ((2, 5, 9, 7), 70, (3, 3), 2, 1, 1, 1, False),        # ragged pixel tile, K over one tile
+    ((1, 32, 13, 11), 48, (3, 3), 1, 1, 1, 2, True),      # two groups of 24 channels
+    ((3, 3, 17, 19), 130, (5, 3), (2, 1), (2, 0), (1, 2), 1, True),
+    ((1, 64, 8, 8), 64, (1, 1), 1, 0, 1, 1, False),       # exactly one tile
+    ((1, 2, 3, 3), 4, (3, 3), 1, 1, 1, 1, True),          # under one tile every way
+    ((1, 8, 6, 6), 8, (3, 3), 1, 1, 1, 8, True),          # depthwise: 1 channel per group
+]
+
+
+@pytest.mark.parametrize("case", TILED_CASES, ids=lambda c: f"{c[0]}-k{c[1]}-{c[2]}-s{c[3]}-g{c[6]}")
+def test_tiled_kernel_matches_direct_bit_for_bit(case):
+    from grilly import _C
+
+    xs, k, ks, stride, padding, dilation, groups, has_bias = case
+    rng = np.random.default_rng(abs(hash(str(case))) % 2**32)
+    x = _g(rng.standard_normal(xs))
+    w = _g(rng.standard_normal((k, xs[1] // groups, *ks)))
+    b = _g(rng.standard_normal(k))._t if has_bias else None
+    args = (x._t, w._t, b, F._pair("s", stride), F._pair("p", padding), F._pair("d", dilation), groups)
+    direct = grilly.Tensor._wrap(_C.conv2d(*args, "direct")).numpy()
+    tiled = grilly.Tensor._wrap(_C.conv2d(*args, "tiled")).numpy()
+    auto = grilly.Tensor._wrap(_C.conv2d(*args)).numpy()
+    assert np.array_equal(direct.view(np.uint32), tiled.view(np.uint32))
+    assert np.array_equal(direct.view(np.uint32), auto.view(np.uint32))
 
 
 def test_conv2d_unbatched_and_padding_strings():

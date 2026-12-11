@@ -143,7 +143,7 @@ fn layer_norm(
 }
 
 #[pyfunction]
-#[pyo3(signature = (x, weight, bias, stride, padding, dilation, groups))]
+#[pyo3(signature = (x, weight, bias, stride, padding, dilation, groups, algo="auto"))]
 #[allow(clippy::too_many_arguments)]
 fn conv2d(
     py: Python<'_>,
@@ -154,14 +154,34 @@ fn conv2d(
     padding: Vec<usize>,
     dilation: Vec<usize>,
     groups: usize,
+    algo: &str,
 ) -> PyResult<PyTensor> {
+    let algo = match algo {
+        "auto" => conv::Algo::Auto,
+        "direct" => conv::Algo::Direct,
+        "tiled" => conv::Algo::Tiled,
+        other => {
+            return Err(PyValueError::new_err(format!(
+                "algo must be 'auto', 'direct' or 'tiled', got {other:?}"
+            )))
+        }
+    };
     let (x, w, b) = (
         x.inner.clone(),
         weight.inner.clone(),
         bias.map(|t| t.inner.clone()),
     );
     run(py, move || {
-        conv::conv2d(&x, &w, b.as_ref(), &stride, &padding, &dilation, groups)
+        conv::conv2d_with(
+            &x,
+            &w,
+            b.as_ref(),
+            &stride,
+            &padding,
+            &dilation,
+            groups,
+            algo,
+        )
     })
 }
 

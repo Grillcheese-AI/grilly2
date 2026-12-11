@@ -140,20 +140,89 @@ fn bias_arg<'a>(bias: Option<&'a Tensor>, fallback: &'a Tensor) -> Arg<'a> {
     Arg::Tensor(bias.unwrap_or(fallback))
 }
 
+/// Which forward kernel runs a convolution. The two give the same bits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Algo {
+    /// Tiled when the tiles would be reasonably full, else direct.
+    Auto,
+    /// g2-conv2d: one invocation per output element.
+    Direct,
+    /// g2-conv2d-tiled: 64-pixel by 64-channel tiles.
+    Tiled,
+}
+
+const TILE: usize = 64;
+/// Workgroup counts per dimension that every Vulkan device allows.
+const MAX_GROUPS: usize = 65_535;
+
+impl Geometry {
+    fn tiles(&self) -> (usize, usize) {
+        let pixels = self.n * self.oh * self.ow;
+        let per_group = (self.k / self.groups).div_ceil(TILE);
+        (pixels.div_ceil(TILE), per_group * self.groups)
+    }
+
+    /// Whether the tiled kernel can run this shape at all.
+    fn tiled_fits(&self) -> bool {
+        let (px, ch) = self.tiles();
+        px > 0 && ch > 0 && px <= MAX_GROUPS && ch <= MAX_GROUPS
+    }
+
+    /// Whether it should: a tile is 64 channels of one group and the
+    /// reduction runs in chunks of 16 taps, so narrow groups (depthwise)
+    /// and tiny reductions leave the tiles mostly padding.
+    fn tiled_pays(&self) -> bool {
+        let (kg, taps) = (
+            self.k / self.groups,
+            self.c / self.groups * self.kh * self.kw,
+        );
+        kg >= 16 && taps >= 16 && self.n * self.oh * self.ow >= TILE
+    }
+}
+
 /// out (N, K, OH, OW) = conv(x, w) + bias[k].
-fn forward_raw(x: &Tensor, w: &Tensor, bias: Option<&Tensor>, g: &Geometry) -> Result<Tensor> {
+fn forward_raw(
+    x: &Tensor,
+    w: &Tensor,
+    bias: Option<&Tensor>,
+    g: &Geometry,
+    algo: Algo,
+) -> Result<Tensor> {
     let out = Tensor::empty(x.device(), &g.output_shape())?;
-    kernels::CONV2D.launch_flat(
-        x.device(),
-        &[
-            Arg::Tensor(x),
-            Arg::Tensor(w),
-            bias_arg(bias, w),
-            Arg::Tensor(&out),
-        ],
-        out.numel(),
-        &g.push(bias.is_some())?,
-    )?;
+    let args = [
+        Arg::Tensor(x),
+        Arg::Tensor(w),
+        bias_arg(bias, w),
+        Arg::Tensor(&out),
+    ];
+    let push = g.push(bias.is_some())?;
+    let tiled = match algo {
+        Algo::Direct => false,
+        Algo::Auto => g.tiled_fits() && g.tiled_pays(),
+        Algo::Tiled if g.tiled_fits() => true,
+        Algo::Tiled => {
+            return Err(Error::Invalid(format!(
+                "conv2d: the tiled kernel cannot run {:?} -> {:?} (too many tiles for one launch)",
+                g.input_shape(),
+                g.output_shape()
+            )))
+        }
+    };
+    if out.numel() == 0 {
+        return Ok(out);
+    }
+    if tiled {
+        let (px, ch) = g.tiles();
+        let local = kernels::CONV2D_TILED.local_size;
+        kernels::CONV2D_TILED.launch(
+            x.device(),
+            &args,
+            [px as u32 * local[0], ch as u32 * local[1], 1],
+            &push,
+        )?;
+    } else {
+        kernels::CONV2D.launch_flat(x.device(), &args, out.numel(), &push)?;
+    }
     Ok(out)
 }
 
@@ -211,6 +280,31 @@ pub fn conv2d(
     padding: &[usize],
     dilation: &[usize],
     groups: usize,
+) -> Result<Tensor> {
+    conv2d_with(
+        input,
+        weight,
+        bias,
+        stride,
+        padding,
+        dilation,
+        groups,
+        Algo::Auto,
+    )
+}
+
+/// [`conv2d`] with the forward kernel chosen by the caller (for tests and
+/// measurements; the result does not depend on it).
+#[allow(clippy::too_many_arguments)]
+pub fn conv2d_with(
+    input: &Tensor,
+    weight: &Tensor,
+    bias: Option<&Tensor>,
+    stride: &[usize],
+    padding: &[usize],
+    dilation: &[usize],
+    groups: usize,
+    algo: Algo,
 ) -> Result<Tensor> {
     check_input("conv2d", input, weight, bias)?;
     let (stride, padding, dilation) = (
@@ -270,7 +364,7 @@ pub fn conv2d(
     };
     g.check_size()?;
 
-    let mut out = forward_raw(input, weight, bias, &g)?;
+    let mut out = forward_raw(input, weight, bias, &g, algo)?;
     let mut inputs = vec![input, weight];
     inputs.extend(bias);
     let has_bias = bias.is_some();
@@ -405,7 +499,7 @@ pub fn conv_transpose2d(
         move |gy, s, needs| {
             let mut grads = vec![
                 if needs[0] {
-                    Some(forward_raw(gy, &s[1], None, &g)?)
+                    Some(forward_raw(gy, &s[1], None, &g, Algo::Auto)?)
                 } else {
                     None
                 },

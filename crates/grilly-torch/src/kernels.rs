@@ -87,6 +87,17 @@ pub const CONV2D: Kernel = Kernel {
     local_size: [256, 1, 1],
 };
 
+/// [`CONV2D`] as an implicit GEMM (g2-conv2d-tiled.glsl): the same
+/// bindings, push block and result. One 16x16 workgroup per tile of 64
+/// output pixels by 64 output channels; workgroups x = pixel tiles,
+/// y = groups * channel tiles.
+pub const CONV2D_TILED: Kernel = Kernel {
+    shader: "g2-conv2d-tiled",
+    bindings: 4,
+    push_words: 17,
+    local_size: [16, 16, 1],
+};
+
 /// Convolution input gradient, and conv_transpose2d's forward
 /// (g2-conv2d-dgrad.glsl). Bindings: gy, w, bias, dx. One invocation per
 /// input element.
@@ -113,6 +124,7 @@ pub const ALL: &[Kernel] = &[
     GEMV,
     LINEAR_BACKWARD,
     CONV2D,
+    CONV2D_TILED,
     CONV2D_DGRAD,
     CONV2D_WGRAD,
 ];
