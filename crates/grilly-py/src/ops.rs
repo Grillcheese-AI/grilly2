@@ -4,7 +4,7 @@
 use grilly_core::fusion::{Graph, Node};
 use grilly_core::generic::{Binary, IntBinary, Reduce, Unary};
 use grilly_core::{DType, Tensor};
-use grilly_torch::{attention, math, shape};
+use grilly_torch::{attention, conv, math, resample, shape};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyTuple;
@@ -42,6 +42,7 @@ fn unary_op(name: &str) -> PyResult<Unary> {
         "ceil" => Unary::Ceil,
         "trunc" => Unary::Trunc,
         "round" => Unary::Round,
+        "leaky_relu" => Unary::LeakyRelu,
         _ => return Err(PyValueError::new_err(format!("unknown unary op {name:?}"))),
     })
 }
@@ -139,6 +140,141 @@ fn layer_norm(
     );
     run(py, move || {
         math::layer_norm(&x, normalized, w.as_ref(), b.as_ref(), eps)
+    })
+}
+
+#[pyfunction]
+#[pyo3(signature = (x, weight, bias, stride, padding, dilation, groups, algo="auto"))]
+#[allow(clippy::too_many_arguments)]
+fn conv2d(
+    py: Python<'_>,
+    x: &PyTensor,
+    weight: &PyTensor,
+    bias: Option<&PyTensor>,
+    stride: Vec<usize>,
+    padding: Vec<usize>,
+    dilation: Vec<usize>,
+    groups: usize,
+    algo: &str,
+) -> PyResult<PyTensor> {
+    let algo = match algo {
+        "auto" => conv::Algo::Auto,
+        "direct" => conv::Algo::Direct,
+        "tiled" => conv::Algo::Tiled,
+        other => {
+            return Err(PyValueError::new_err(format!(
+                "algo must be 'auto', 'direct' or 'tiled', got {other:?}"
+            )))
+        }
+    };
+    let (x, w, b) = (
+        x.inner.clone(),
+        weight.inner.clone(),
+        bias.map(|t| t.inner.clone()),
+    );
+    run(py, move || {
+        conv::conv2d_with(
+            &x,
+            &w,
+            b.as_ref(),
+            &stride,
+            &padding,
+            &dilation,
+            groups,
+            algo,
+        )
+    })
+}
+
+#[pyfunction]
+#[pyo3(signature = (x, weight, bias, stride, padding, output_padding, groups, dilation))]
+#[allow(clippy::too_many_arguments)]
+fn conv_transpose2d(
+    py: Python<'_>,
+    x: &PyTensor,
+    weight: &PyTensor,
+    bias: Option<&PyTensor>,
+    stride: Vec<usize>,
+    padding: Vec<usize>,
+    output_padding: Vec<usize>,
+    groups: usize,
+    dilation: Vec<usize>,
+) -> PyResult<PyTensor> {
+    let (x, w, b) = (
+        x.inner.clone(),
+        weight.inner.clone(),
+        bias.map(|t| t.inner.clone()),
+    );
+    run(py, move || {
+        conv::conv_transpose2d(
+            &x,
+            &w,
+            b.as_ref(),
+            &stride,
+            &padding,
+            &output_padding,
+            groups,
+            &dilation,
+        )
+    })
+}
+
+#[pyfunction]
+#[pyo3(signature = (x, out_h, out_w, mode, align_corners, scale_factor))]
+fn interpolate(
+    py: Python<'_>,
+    x: &PyTensor,
+    out_h: usize,
+    out_w: usize,
+    mode: &str,
+    align_corners: bool,
+    scale_factor: Option<(f64, f64)>,
+) -> PyResult<PyTensor> {
+    let mode = match mode {
+        "nearest" => resample::Resize::Nearest,
+        "bilinear" => resample::Resize::Bilinear,
+        other => return Err(PyValueError::new_err(format!("unknown mode {other:?}"))),
+    };
+    let x = x.inner.clone();
+    run(py, move || {
+        resample::interpolate(
+            &x,
+            out_h,
+            out_w,
+            mode,
+            align_corners,
+            scale_factor.map(|(a, b)| [a, b]),
+        )
+    })
+}
+
+#[pyfunction]
+#[pyo3(signature = (x, grid, mode, padding_mode, align_corners))]
+fn grid_sample(
+    py: Python<'_>,
+    x: &PyTensor,
+    grid: &PyTensor,
+    mode: &str,
+    padding_mode: &str,
+    align_corners: bool,
+) -> PyResult<PyTensor> {
+    let mode = match mode {
+        "bilinear" => resample::Sample::Bilinear,
+        "nearest" => resample::Sample::Nearest,
+        other => return Err(PyValueError::new_err(format!("unknown mode {other:?}"))),
+    };
+    let padding = match padding_mode {
+        "zeros" => resample::Padding::Zeros,
+        "border" => resample::Padding::Border,
+        other => {
+            return Err(PyValueError::new_err(format!(
+                "unknown padding_mode {other:?}"
+            )))
+        }
+    };
+    let (x, grid) = (x.inner.clone(), grid.inner.clone());
+    run(py, move || {
+        resample::grid_sample(&x, &grid, mode, padding, align_corners)
     })
 }
 
@@ -739,6 +875,10 @@ fn deterministic() -> bool {
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(gather, m)?)?;
     m.add_function(wrap_pyfunction!(rms_norm, m)?)?;
+    m.add_function(wrap_pyfunction!(conv2d, m)?)?;
+    m.add_function(wrap_pyfunction!(interpolate, m)?)?;
+    m.add_function(wrap_pyfunction!(grid_sample, m)?)?;
+    m.add_function(wrap_pyfunction!(conv_transpose2d, m)?)?;
     m.add_function(wrap_pyfunction!(add_rms_norm, m)?)?;
     m.add_function(wrap_pyfunction!(index_select, m)?)?;
     m.add_function(wrap_pyfunction!(index_tensor, m)?)?;
