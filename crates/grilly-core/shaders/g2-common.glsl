@@ -146,7 +146,8 @@ const uint UN_NEG = 0, UN_ABS = 1, UN_SIGN = 2, UN_EXP = 3, UN_LOG = 4, UN_SQRT 
            UN_TANH = 7, UN_SIGMOID = 8, UN_ADD_S = 9, UN_MUL_S = 10, UN_RSUB_S = 11, UN_RDIV_S = 12,
            UN_POW_S = 13, UN_CLAMP = 14, UN_CLAMP_MASK = 15, UN_GELU = 16, UN_GELU_GRAD = 17,
            UN_IS_FINITE = 18, UN_IS_INF = 19, UN_IS_NAN = 20, UN_SIN = 21, UN_COS = 22, UN_FLOOR = 23, UN_CEIL = 24,
-           UN_TRUNC = 25, UN_ROUND = 26;
+           UN_TRUNC = 25, UN_ROUND = 26,
+           UN_LEAKY_RELU = 27, UN_LEAKY_RELU_GRAD = 28;
 
 // f(v; a, b)
 float g2_unary(uint op, float v, float a, float b) {
@@ -188,6 +189,9 @@ float g2_unary(uint op, float v, float a, float b) {
         case UN_CEIL: r = ceil(v); break;
         case UN_TRUNC: r = trunc(v); break;
         case UN_ROUND: r = roundEven(v); break;  // torch rounds half to even
+        // torch's rule: the slope applies wherever x > 0 is false (zero, NaN)
+        case UN_LEAKY_RELU: r = v > 0.0 ? v : v * a; break;
+        case UN_LEAKY_RELU_GRAD: r = v > 0.0 ? 1.0 : a; break;
         default: r = NAN;
     }
     return r;

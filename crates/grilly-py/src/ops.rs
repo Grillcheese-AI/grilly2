@@ -42,6 +42,7 @@ fn unary_op(name: &str) -> PyResult<Unary> {
         "ceil" => Unary::Ceil,
         "trunc" => Unary::Trunc,
         "round" => Unary::Round,
+        "leaky_relu" => Unary::LeakyRelu,
         _ => return Err(PyValueError::new_err(format!("unknown unary op {name:?}"))),
     })
 }

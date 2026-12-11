@@ -39,8 +39,7 @@ def relu(input: Tensor, inplace: bool = False) -> Tensor:
 def leaky_relu(input: Tensor, negative_slope: float = 0.01, inplace: bool = False) -> Tensor:
     if inplace:
         raise _not_yet("leaky_relu(inplace=True)")
-    x = _require_tensor("input", input)
-    return _ops.where(x > 0, x, x * negative_slope)
+    return _ops._unary(input, "leaky_relu", negative_slope)
 
 
 def prelu(input: Tensor, weight: Tensor) -> Tensor:
