@@ -7,6 +7,7 @@ pub mod conv;
 pub mod fused;
 pub mod kernels;
 pub mod math;
+pub mod resample;
 pub mod shape;
 
 use grilly_core::autograd::{self, Backward, SavedTensor};

@@ -4,7 +4,7 @@
 use grilly_core::fusion::{Graph, Node};
 use grilly_core::generic::{Binary, IntBinary, Reduce, Unary};
 use grilly_core::{DType, Tensor};
-use grilly_torch::{attention, conv, math, shape};
+use grilly_torch::{attention, conv, math, resample, shape};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyTuple;
@@ -215,6 +215,65 @@ fn conv_transpose2d(
             groups,
             &dilation,
         )
+    })
+}
+
+#[pyfunction]
+#[pyo3(signature = (x, out_h, out_w, mode, align_corners, scale_factor))]
+fn interpolate(
+    py: Python<'_>,
+    x: &PyTensor,
+    out_h: usize,
+    out_w: usize,
+    mode: &str,
+    align_corners: bool,
+    scale_factor: Option<(f64, f64)>,
+) -> PyResult<PyTensor> {
+    let mode = match mode {
+        "nearest" => resample::Resize::Nearest,
+        "bilinear" => resample::Resize::Bilinear,
+        other => return Err(PyValueError::new_err(format!("unknown mode {other:?}"))),
+    };
+    let x = x.inner.clone();
+    run(py, move || {
+        resample::interpolate(
+            &x,
+            out_h,
+            out_w,
+            mode,
+            align_corners,
+            scale_factor.map(|(a, b)| [a, b]),
+        )
+    })
+}
+
+#[pyfunction]
+#[pyo3(signature = (x, grid, mode, padding_mode, align_corners))]
+fn grid_sample(
+    py: Python<'_>,
+    x: &PyTensor,
+    grid: &PyTensor,
+    mode: &str,
+    padding_mode: &str,
+    align_corners: bool,
+) -> PyResult<PyTensor> {
+    let mode = match mode {
+        "bilinear" => resample::Sample::Bilinear,
+        "nearest" => resample::Sample::Nearest,
+        other => return Err(PyValueError::new_err(format!("unknown mode {other:?}"))),
+    };
+    let padding = match padding_mode {
+        "zeros" => resample::Padding::Zeros,
+        "border" => resample::Padding::Border,
+        other => {
+            return Err(PyValueError::new_err(format!(
+                "unknown padding_mode {other:?}"
+            )))
+        }
+    };
+    let (x, grid) = (x.inner.clone(), grid.inner.clone());
+    run(py, move || {
+        resample::grid_sample(&x, &grid, mode, padding, align_corners)
     })
 }
 
@@ -816,6 +875,8 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(gather, m)?)?;
     m.add_function(wrap_pyfunction!(rms_norm, m)?)?;
     m.add_function(wrap_pyfunction!(conv2d, m)?)?;
+    m.add_function(wrap_pyfunction!(interpolate, m)?)?;
+    m.add_function(wrap_pyfunction!(grid_sample, m)?)?;
     m.add_function(wrap_pyfunction!(conv_transpose2d, m)?)?;
     m.add_function(wrap_pyfunction!(add_rms_norm, m)?)?;
     m.add_function(wrap_pyfunction!(index_select, m)?)?;

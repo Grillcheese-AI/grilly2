@@ -117,6 +117,28 @@ pub const CONV2D_WGRAD: Kernel = Kernel {
     local_size: [64, 1, 1],
 };
 
+/// F.interpolate, nearest or bilinear, and its gradient (g2-resize.glsl).
+/// Bindings: src, dst. Push: {planes, H, W, OH, OW, mode, align, pass,
+/// scale_h, scale_w}. Pass 0: one invocation per output element; pass 1:
+/// one per input element.
+pub const RESIZE: Kernel = Kernel {
+    shader: "g2-resize",
+    bindings: 2,
+    push_words: 10,
+    local_size: [256, 1, 1],
+};
+
+/// F.grid_sample and its grid gradient (g2-grid-sample.glsl). Bindings:
+/// input, grid, gy, dst. Push: {N, C, H, W, OH, OW, mode, padding, align,
+/// pass}. Pass 0: one invocation per output element; pass 1: one per grid
+/// point.
+pub const GRID_SAMPLE: Kernel = Kernel {
+    shader: "g2-grid-sample",
+    bindings: 4,
+    push_words: 10,
+    local_size: [256, 1, 1],
+};
+
 pub const ALL: &[Kernel] = &[
     RELU,
     RELU_BACKWARD,
@@ -127,6 +149,8 @@ pub const ALL: &[Kernel] = &[
     CONV2D_TILED,
     CONV2D_DGRAD,
     CONV2D_WGRAD,
+    RESIZE,
+    GRID_SAMPLE,
 ];
 
 /// Block-sparse attention forward (g2-flash-fwd.glsl). Bindings: q, k, v,

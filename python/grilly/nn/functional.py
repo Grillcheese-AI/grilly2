@@ -13,7 +13,7 @@ from .. import relu as _relu
 
 __all__ = [
     "conv2d", "conv_transpose2d", "cosine_similarity", "cross_entropy", "dropout", "embedding", "gelu",
-    "layer_norm", "leaky_relu", "linear", "log_softmax", "mse_loss", "nll_loss", "normalize",
+    "grid_sample", "interpolate", "layer_norm", "leaky_relu", "linear", "log_softmax", "mse_loss", "nll_loss", "normalize",
     "pixel_shuffle", "pixel_unshuffle", "prelu", "relu", "scaled_dot_product_attention", "sigmoid",
     "silu", "softmax", "tanh",
 ]
@@ -108,6 +108,58 @@ def conv_transpose2d(input: Tensor, weight: Tensor, bias=None, stride=1, padding
                                          _pair("output_padding", output_padding), int(groups),
                                          _pair("dilation", dilation)))
     return y.squeeze(0) if unbatched else y
+
+
+def interpolate(input: Tensor, size=None, scale_factor=None, mode: str = "nearest", align_corners=None,
+                recompute_scale_factor=None, antialias: bool = False) -> Tensor:
+    """Resize a (N, C, H, W) tensor; ``mode`` is ``"nearest"`` or ``"bilinear"``."""
+    x = _require_tensor("input", input)
+    if x.dim() != 4:
+        raise _not_yet(f"interpolate on a {x.dim()}-d input (only (N, C, H, W))")
+    if mode not in ("nearest", "bilinear"):
+        raise _not_yet(f"interpolate(mode={mode!r})")
+    if antialias:
+        raise _not_yet("interpolate(antialias=True)")
+    if mode == "nearest":
+        if align_corners is not None:
+            raise ValueError("align_corners option can only be set with the interpolating modes: "
+                             "linear | bilinear | bicubic | trilinear")
+        align_corners = False
+    elif align_corners is None:
+        align_corners = False
+    if (size is None) == (scale_factor is None):
+        raise ValueError("only one of size or scale_factor should be defined" if size is not None
+                         else "either size or scale_factor should be defined")
+    h, w = x.shape[2], x.shape[3]
+    if size is not None:
+        if recompute_scale_factor:
+            raise ValueError("recompute_scale_factor is not meaningful with an explicit size.")
+        oh, ow = _pair("size", size)
+        factors = None
+    else:
+        fh, fw = (float(v) for v in _pair("scale_factor", scale_factor)) if not isinstance(
+            scale_factor, (int, float)) else (float(scale_factor),) * 2
+        oh, ow = math.floor(h * fh), math.floor(w * fw)
+        factors = None if recompute_scale_factor else (fh, fw)
+    if oh <= 0 or ow <= 0:
+        raise RuntimeError(f"Input and output sizes should be greater than 0, but got input (H: {h}, W: {w}) "
+                           f"output (H: {oh}, W: {ow})")
+    return Tensor._wrap(_C.interpolate(x._t, int(oh), int(ow), mode, bool(align_corners), factors))
+
+
+def grid_sample(input: Tensor, grid: Tensor, mode: str = "bilinear", padding_mode: str = "zeros",
+                align_corners=None) -> Tensor:
+    """Sample a (N, C, H, W) input at a (N, H_out, W_out, 2) grid of (x, y)
+    in [-1, 1]. Differentiable with respect to ``grid``; the gradient with
+    respect to ``input`` is not implemented and raises at ``backward``."""
+    x, g = _require_tensor("input", input), _require_tensor("grid", grid)
+    if x.dim() != 4:
+        raise _not_yet(f"grid_sample on a {x.dim()}-d input (only (N, C, H, W))")
+    if mode not in ("bilinear", "nearest"):
+        raise _not_yet(f"grid_sample(mode={mode!r})")
+    if padding_mode not in ("zeros", "border"):
+        raise _not_yet(f"grid_sample(padding_mode={padding_mode!r})")
+    return Tensor._wrap(_C.grid_sample(x._t, g._t, mode, padding_mode, bool(align_corners)))
 
 
 def pixel_shuffle(input: Tensor, upscale_factor: int) -> Tensor:
