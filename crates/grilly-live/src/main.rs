@@ -59,6 +59,7 @@ fn main() {
 mod cli {
     use std::path::PathBuf;
 
+    use grilly_live::generator::default_weights;
     use grilly_live::windows::{MethodChoice, Options, Target};
 
     pub const USAGE: &str = "\
@@ -81,6 +82,8 @@ OPTIONS
     --method motion|rife   motion: block matching, the default and fastest
                            rife: the learned network (needs its weights)
     --scale S              RIFE flow scale: 0.25, 0.5 (default) or 1
+                           (1 drops to 0.5 for a while when it cannot
+                           keep up)
     --weights PATH         RIFE weights; default: grilly's cache
                            (see tools/fetch_rife.py)
     --factor N             frame-rate multiple (default 2)
@@ -95,22 +98,6 @@ OPTIONS
     --quiet                no statistics line each second
 
 Ctrl+Alt+G, Ctrl+C, or closing the window stops it.";
-
-    /// Where grilly.video.rife.default_weights() looks.
-    fn default_weights() -> PathBuf {
-        if let Some(path) = std::env::var_os("GRILLY_RIFE_WEIGHTS") {
-            return path.into();
-        }
-        let cache = std::env::var_os("GRILLY_CACHE")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"));
-                PathBuf::from(home.unwrap_or_default())
-                    .join(".cache")
-                    .join("grilly")
-            });
-        cache.join("rife").join("rife-v4.26.safetensors")
-    }
 
     fn number<T: std::str::FromStr>(flag: &str, value: Option<String>) -> Result<T, String> {
         let value = value.ok_or_else(|| format!("{flag} needs a value"))?;

@@ -12,11 +12,39 @@
 //! and one read-back each: the way through system memory, where textures
 //! cannot be shared. Both generate the same pixels.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use grilly_core::{DType, Device, Error, MemClass, Result, Tensor};
 use grilly_infer::safetensors::SafeTensorsFile;
 use grilly_video::{bgra_to_rgb, framegen, rgb_to_bgra_in, rife};
+
+/// Where grilly.video.rife.default_weights() looks: `GRILLY_RIFE_WEIGHTS`,
+/// else `rife/rife-v4.26.safetensors` under `GRILLY_CACHE`, else under
+/// `.cache/grilly` in the home directory.
+pub fn default_weights() -> PathBuf {
+    if let Some(path) = std::env::var_os("GRILLY_RIFE_WEIGHTS") {
+        return path.into();
+    }
+    let cache = std::env::var_os("GRILLY_CACHE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"));
+            PathBuf::from(home.unwrap_or_default())
+                .join(".cache")
+                .join("grilly")
+        });
+    cache.join("rife").join("rife-v4.26.safetensors")
+}
+
+/// The RIFE flow scale a generator that cannot keep up steps down to, and
+/// no further: the default, which keeps up with 1080p at 30 fps.
+const LOWEST_SCALE: f64 = 0.5;
+
+/// The flow scale one step below `scale`: half of it, but not below
+/// [`LOWEST_SCALE`]. None when it is already there or below.
+fn lower(scale: f64) -> Option<f64> {
+    (scale > LOWEST_SCALE).then(|| (scale / 2.0).max(LOWEST_SCALE))
+}
 
 /// How in-between frames are made.
 pub enum Method {
@@ -104,6 +132,9 @@ pub struct Generator {
     method: Method,
     factor: usize,
     previous: Option<Held>,
+    /// The RIFE flow scale the generator was made with, which
+    /// [`Generator::restore_scale`] goes back to.
+    chosen_scale: Option<f64>,
 }
 
 impl Generator {
@@ -114,11 +145,13 @@ impl Generator {
                 "factor must be at least 2, got {factor}"
             )));
         }
+        let chosen_scale = Generator::scale_of(&method);
         Ok(Generator {
             device,
             method,
             factor,
             previous: None,
+            chosen_scale,
         })
     }
 
@@ -129,6 +162,47 @@ impl Generator {
     /// Forget the previous frame: the next one starts a new sequence.
     pub fn reset(&mut self) {
         self.previous = None;
+    }
+
+    fn scale_of(method: &Method) -> Option<f64> {
+        match method {
+            Method::Rife { scale, .. } => Some(*scale),
+            Method::Motion { .. } => None,
+        }
+    }
+
+    /// The RIFE flow scale in use; None for block matching.
+    pub fn scale(&self) -> Option<f64> {
+        Generator::scale_of(&self.method)
+    }
+
+    /// Make generating cheaper: halve the RIFE flow scale, down to 0.5 and
+    /// no further. Returns the new scale, or None when there is no lower
+    /// one (or the method is block matching), in which case nothing
+    /// changes. The next frame starts a new sequence: how far a frame is
+    /// padded depends on the scale.
+    pub fn lower_scale(&mut self) -> Option<f64> {
+        let Method::Rife { scale, .. } = &mut self.method else {
+            return None;
+        };
+        let lower = lower(*scale)?;
+        *scale = lower;
+        self.previous = None;
+        Some(lower)
+    }
+
+    /// Go back to the flow scale the generator was made with. Returns
+    /// whether that changed anything; if it did, the next frame starts a
+    /// new sequence.
+    pub fn restore_scale(&mut self) -> bool {
+        match (&mut self.method, self.chosen_scale) {
+            (Method::Rife { scale, .. }, Some(chosen)) if *scale != chosen => {
+                *scale = chosen;
+                self.previous = None;
+                true
+            }
+            _ => false,
+        }
     }
 
     fn hold(&self, frame: Captured<'_>) -> Result<Held> {
@@ -341,6 +415,73 @@ mod tests {
         assert!(on_gpu
             .push_gpu(&Tensor::zeros(&device, &[4]).unwrap())
             .is_err());
+    }
+
+    #[test]
+    fn the_scale_steps_down_by_halves_to_one_half_and_no_further() {
+        assert_eq!(lower(4.0), Some(2.0));
+        assert_eq!(lower(2.0), Some(1.0));
+        assert_eq!(lower(1.0), Some(0.5));
+        assert_eq!(lower(0.5), None);
+        assert_eq!(lower(0.25), None);
+        // block matching has no scale to lower
+        let device = Device::default_device().expect("a GPU");
+        let mut g = Generator::new(device, Method::motion(), 2).unwrap();
+        assert_eq!(
+            (g.lower_scale(), g.scale(), g.restore_scale()),
+            (None, None, false)
+        );
+    }
+
+    /// A lowered generator makes, bit for bit, the frames a generator made
+    /// at the lower scale makes, and a restored one those of the scale it
+    /// was made with: the scale is all that changes. Grilly against
+    /// grilly, same kernels and order, so exact. Needs the RIFE weights
+    /// (tools/fetch_rife.py); without them it says so and passes.
+    #[test]
+    fn a_lowered_scale_generates_what_that_scale_generates() {
+        let weights = default_weights();
+        if !weights.exists() {
+            eprintln!("skipped: no RIFE weights at {}", weights.display());
+            return;
+        }
+        let device = Device::default_device().expect("a GPU");
+        let rife = |scale| {
+            let method = Method::rife(&device, &weights, scale).unwrap();
+            Generator::new(device.clone(), method, 2).unwrap()
+        };
+        let (w, h) = (160, 96);
+        let (a, b) = (frame(w, h, w * 4, 0), frame(w, h, w * 4, 5));
+        let push = |g: &mut Generator, bytes: &[u8]| {
+            g.push(Captured {
+                bytes,
+                width: w,
+                height: h,
+                pitch: w * 4,
+            })
+            .unwrap()
+        };
+        let (mut full, mut half) = (rife(1.0), rife(0.5));
+        push(&mut full, &a);
+        push(&mut half, &a);
+        let (want_full, want_half) = (push(&mut full, &b), push(&mut half, &b));
+        assert_eq!(want_full.len(), 1);
+        // the two scales must differ, or the comparisons below prove nothing
+        assert_ne!(want_full, want_half);
+
+        let mut g = rife(1.0);
+        assert!(push(&mut g, &a).is_empty());
+        assert_eq!(g.lower_scale(), Some(0.5));
+        assert_eq!(g.scale(), Some(0.5));
+        // the frame held at the old scale is not paired with
+        assert!(push(&mut g, &a).is_empty());
+        assert_eq!(push(&mut g, &b), want_half);
+        assert_eq!(g.lower_scale(), None);
+        assert!(g.restore_scale());
+        assert_eq!(g.scale(), Some(1.0));
+        assert!(!g.restore_scale());
+        assert!(push(&mut g, &a).is_empty());
+        assert_eq!(push(&mut g, &b), want_full);
     }
 
     #[test]

@@ -76,9 +76,12 @@ matching, with no frame shown late.
   (60 fps on a 60 Hz display) is left alone, and the overlay hides.
 - If generating takes more than 85% of the source's frame time for most
   of a second, it cannot keep up: frames would be skipped, shown late,
-  and the GPU would never rest. `grilly-live` says so, stops generating
-  and shows the window as it is, and tries again when the window changes
-  size or after 30 seconds.
+  and the GPU would never rest. `grilly-live` says so. With RIFE above
+  `--scale 0.5` it halves the flow scale and carries on generating
+  (scale 1 costs about half as much again as 0.5); otherwise it stops
+  generating and shows the window as it is. Either way it goes back to
+  the setting asked for when the window changes size, or after 30
+  seconds, and measures it again.
 
 **Following the window in front.** With `--follow` there is no fixed
 window: whatever is in front is watched, and when another window comes

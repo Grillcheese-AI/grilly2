@@ -174,7 +174,8 @@ const MAX_PENDING: usize = 6;
 const LATE: f64 = 0.005;
 /// The overlay hides when nothing has been generated for this long.
 const IDLE: f64 = 0.5;
-/// After generating was given up as too slow, it is tried again when the
+/// After generating was found too slow, and the RIFE flow scale lowered or
+/// generating given up, the setting asked for is tried again when the
 /// window changes size, or after this long.
 const RETRY: f64 = 30.0;
 /// A pixel this dark in each of red, green and blue (out of 255) counts as
@@ -267,13 +268,17 @@ fn work(
     };
     let gpu = |e: grilly_core::Error| e.to_string();
 
-    // Overload (see pacing::Load): once generating is found too slow, frames
-    // pass through untouched until the window changes size or RETRY passes.
+    // Overload (see pacing::Load): once generating is found too slow, RIFE
+    // drops to a lower flow scale; when there is none, frames pass through
+    // untouched. Either way until the window changes size or RETRY passes,
+    // when the setting asked for is measured again. `lowered` holds the size
+    // and that time; `resting` is set while frames pass through.
     let mut load = Load::new();
     // GRILLY_LIVE_TRACE=1 prints every captured frame's work time
     let trace = std::env::var_os("GRILLY_LIVE_TRACE").is_some();
     let (mut traced, mut generated_at, mut lead) = (0.0f64, 0.0f64, 0.0f64);
-    let mut resting: Option<((u32, u32), f64)> = None;
+    let mut lowered: Option<((u32, u32), f64)> = None;
+    let mut resting = false;
     let (mut blank, mut told_blank) = (Blank::new(), false);
 
     while !shared.quit.load(Ordering::SeqCst) {
@@ -283,10 +288,11 @@ fn work(
             gen = now_gen;
             capture = None;
             generator.reset();
+            generator.restore_scale();
             pacer.reset();
             schedule.reset();
             load.reset();
-            (blank, resting) = (Blank::new(), None);
+            (blank, lowered, resting) = (Blank::new(), None, false);
             shared.blank.store(false, Ordering::Relaxed);
             let target = shared.target.load(Ordering::SeqCst);
             if target != 0 {
@@ -405,12 +411,13 @@ fn work(
                 height: height as usize,
                 pitch,
             };
-            if resting.is_some_and(|(size, until)| size != (width, height) || started >= until) {
-                resting = None;
+            if lowered.is_some_and(|(size, until)| size != (width, height) || started >= until) {
+                (lowered, resting) = (None, false);
+                generator.restore_scale();
                 load.reset();
             }
             let step = match pacer.on_frame(time) {
-                Step::Generate { .. } if resting.is_some() || is_blank => Step::Fast,
+                Step::Generate { .. } if resting || is_blank => Step::Fast,
                 step => step,
             };
             let mut budget = None;
@@ -515,14 +522,27 @@ fn work(
                 traced = time;
             }
             if budget.is_some_and(|interval| load.record(work, interval)) {
-                eprintln!(
-                    "too slow to keep up at {width}x{height}: generating takes {:.0}% of the time between \
-                     frames. Showing the window as it is. A smaller window, --method motion or a lower \
-                     --scale would fit; it is tried again when the window changes size.",
-                    load.ratio() * 100.0
-                );
-                resting = Some(((width, height), now() + RETRY));
-                generator.reset();
+                let share = load.ratio() * 100.0;
+                let was = generator.scale();
+                match (was, generator.lower_scale()) {
+                    (Some(was), Some(scale)) => eprintln!(
+                        "too slow to keep up at {width}x{height} with RIFE at scale {was}: generating \
+                         takes {share:.0}% of the time between frames. Using scale {scale} until the \
+                         window changes size, or for {RETRY:.0} s."
+                    ),
+                    _ => {
+                        resting = true;
+                        generator.reset();
+                        eprintln!(
+                            "too slow to keep up at {width}x{height}: generating takes {share:.0}% of \
+                             the time between frames. Showing the window as it is. A smaller window, \
+                             --method motion or a lower --scale would fit; it is tried again when the \
+                             window changes size, or in {RETRY:.0} s."
+                        );
+                    }
+                }
+                lowered = Some(((width, height), now() + RETRY));
+                load.reset();
                 schedule.reset();
             }
             let n = shared.captured.fetch_add(1, Ordering::SeqCst) + 1;
