@@ -11,7 +11,7 @@ stages, in this order:
 | stage | what | status |
 |---|---|---|
 | 1 | frames on the GPU: 4:2:0 YUV to and from RGB tensors, a frame ring, file decode and encode | **done** |
-| 2 | frame generation: an in-between frame from two neighbours | **motion-compensated done**; learned planned ([below](#stage-2-frame-generation)) |
+| 2 | frame generation: an in-between frame from two neighbours | **done**: motion-compensated, and learned (RIFE) ([below](#stage-2-frame-generation)) |
 | 3 | the D3D11 → Vulkan bridge: a player's frames into grilly without a CPU copy | planned |
 | 4 | capture from players: hooks in a player or browser process | last, and not in this repository |
 
@@ -137,6 +137,7 @@ pip install grilly2[video]             # PyAV
 python -m grilly.video clip.mp4                    # 2x, in an ffplay window
 python -m grilly.video clip.mp4 --factor 4         # 4x
 python -m grilly.video clip.mp4 --out clip60.mp4   # write H.264 instead
+python -m grilly.video clip.mp4 --method rife --scale 0.5   # the learned network (below)
 ```
 
 Playing needs `ffplay` (part of FFmpeg) on `PATH`. Frames go NV12 → RGB →
@@ -146,24 +147,93 @@ On the RX 6750 XT, a 1080p30 clip produces 154 frames a second this way,
 decoding included: 2.5 times what 60 fps playback needs. `--radius`,
 `--block` and `--occlusion` set the same parameters as the API.
 
-### Learned (next)
+### Learned: RIFE
 
-A RIFE-style network predicts optical flow and a fusion mask, and handles
-exactly the cases above better. It also gives the next stage's
-super-resolution its building blocks. It needs these ops, written as
-grilly Vulkan kernels like every other grilly op, with forward, backward,
-and tests against torch:
+`grilly.video.rife` is RIFE v4.26 (Huang et al., ECCV 2022;
+[Practical-RIFE](https://github.com/hzwer/Practical-RIFE), MIT). It
+predicts the two optical flows from the wanted moment to each neighbour
+and a blend mask, coarse to fine over five blocks, then warps both frames
+and blends them. It handles what block matching does badly: non-rigid
+motion, blur, occlusion. Any `t` in (0, 1) comes from one pass.
 
-- `conv2d`, and `conv_transpose2d` for the decoder half;
-- `grid_sample` (bilinear, border padding), for warping by a flow field;
-- `interpolate` (bilinear, and nearest), and `pixel_shuffle`;
-- `leaky_relu` and `prelu`, if they are not already covered by the
-  elementwise kernels;
-- a loader for the network's weights.
+```python
+from grilly import video
 
-Once those exist, `video.interpolate(..., method="learned")` can sit
-behind the same API, and the motion-compensated path stays as the fast
-fallback.
+rife = video.rife.load(scale=0.5)               # the converted weights
+mid = rife(a, b)                                # (3, H, W), t = 0.5
+frames = video.generate(video.decode("clip.mp4"), 2, method="rife", model=rife)
+```
+
+```sh
+python -m grilly.video clip.mp4 --method rife --scale 0.5
+```
+
+**Weights.** They are not in this repository or the package. The authors
+publish them as a torch pickle; `tools/convert_rife.py` fetches the
+archive from their Hugging Face repository (`hzwer/RIFE`), checks its
+sha256, reads it with `torch.load(weights_only=True)` (which cannot run
+code from the file) and writes safetensors into grilly's cache
+(`~/.cache/grilly/rife/`, or `$GRILLY_CACHE`, or the file
+`$GRILLY_RIFE_WEIGHTS` names). That needs torch once, CPU is enough:
+
+```sh
+pip install torch safetensors huggingface_hub
+python tools/convert_rife.py
+```
+
+**`scale`** is the resolution the flow is estimated at, as a fraction of
+the frame: 1.0, 0.5 or 0.25 (also 2.0 and 4.0 for small frames). The
+warp and the blend are always at full resolution. 0.5 is the usual
+setting from 1080p up, and what real time at 1080p needs on this card.
+
+**How it runs.** `rife.define` is the network written once against the
+torch API. That one source builds over grilly, where it runs, and over
+torch, where the tests check it: with the same weights the two give the
+same frame to 6e-6. Run as written, though, most of a frame goes to the
+full-resolution elementwise work between blocks, so `Rife` by default
+runs a fused path instead:
+
+- each convolution applies the scale, residual add and `leaky_relu` that
+  follow it in the same kernel (`conv2d_fused`);
+- three kernels carry the state between blocks (`g2-rife-assemble`,
+  `g2-rife-update`, `g2-rife-blend`). A resized pixel reads at most four
+  full-resolution pixels, so the warped, concatenated 24-channel tensors
+  the plain network forms are computed at just those and never built;
+- the padded copy and encoder features of the two most recent frames are
+  kept, so a stream encodes each frame once.
+
+The fused path repeats the plain network's arithmetic step for step. Its
+frame is the plain network's **bit for bit**, and the tests hold it to
+that (`tests/python/test_video_rife.py`). `rife.load(fused=False)` runs
+the network as written.
+
+On the RX 6750 XT, per generated frame, frames arriving as a stream:
+
+| | flow at 1/2 scale | flow at full scale |
+|---|---:|---:|
+| 1920×1080, as written | 85 ms | 146 ms |
+| 1920×1080, fused | 21.1 ms | 35.7 ms |
+| 1280×720, fused | 12.3 ms | 19.1 ms |
+
+And through the player, decoding and conversion included, frames out per
+second from a 30 fps clip (60 is real time):
+
+| | RIFE, 1/2 scale | RIFE, full scale | motion compensation |
+|---|---:|---:|---:|
+| 1920×1080 | 72 | 47 | 164 |
+| 1280×720 | 129 | 82 | 313 |
+
+**Limits.**
+
+- Inference only. Training RIFE needs `grid_sample`'s gradient with
+  respect to its input (the network warps its own encoder features),
+  which grilly does not have yet.
+- `scale` must be a power of two from 0.25 to 4; the network's size
+  arithmetic is exact only for those. Frames are padded with zeros to a
+  multiple of `64 / scale` and cropped back, as the reference does (it
+  pads to 128; 64 is what the network needs).
+- A scene cut still produces one wrong in-between frame; skip generation
+  at the cut.
 
 ## Stage 3: the D3D11 → Vulkan bridge
 
