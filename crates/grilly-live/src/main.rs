@@ -68,9 +68,11 @@ Captures a window, generates the frames between the ones it shows, and
 displays the result in a click-through overlay on top of it.
 
 USAGE
-    grilly-live (--title TEXT | --hwnd HANDLE | --foreground [SECONDS]) [OPTIONS]
+    grilly-live (--follow | --title TEXT | --hwnd HANDLE | --foreground [SECONDS]) [OPTIONS]
 
 WHICH WINDOW
+    --follow               whatever window is in front, switching when you
+                           bring another to the front
     --title TEXT           the first visible window whose title contains TEXT
     --hwnd HANDLE          a window handle (decimal, or hex with 0x)
     --foreground [SECONDS] the window in front after SECONDS (default 3)
@@ -137,6 +139,7 @@ Ctrl+Alt+G, Ctrl+C, or closing the window stops it.";
         while let Some(flag) = args.next() {
             match flag.as_str() {
                 "-h" | "--help" => return Ok(None),
+                "--follow" => target = Some(Target::Follow),
                 "--title" => target = Some(Target::Title(args.next().ok_or("--title needs text")?)),
                 "--hwnd" => {
                     let text = args.next().ok_or("--hwnd needs a handle")?;
@@ -174,7 +177,8 @@ Ctrl+Alt+G, Ctrl+C, or closing the window stops it.";
                 other => return Err(format!("unknown argument {other:?}")),
             }
         }
-        options.target = target.ok_or("say which window: --title, --hwnd or --foreground")?;
+        options.target =
+            target.ok_or("say which window: --follow, --title, --hwnd or --foreground")?;
         options.method = match method.as_str() {
             "motion" => MethodChoice::Motion,
             "rife" => MethodChoice::Rife {

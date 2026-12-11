@@ -4,7 +4,8 @@ use ::windows::core::BOOL;
 use ::windows::Win32::Foundation::{HWND, LPARAM, RECT};
 use ::windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
 use ::windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetForegroundWindow, GetWindowTextW, IsIconic, IsWindow, IsWindowVisible,
+    EnumWindows, GetAncestor, GetClassNameW, GetForegroundWindow, GetWindowTextW, IsIconic,
+    IsWindow, IsWindowVisible, GA_ROOT,
 };
 
 /// A window handle as a plain number, so it can cross threads.
@@ -33,6 +34,42 @@ pub fn is_alive(handle: Handle) -> bool {
 pub fn is_minimized(handle: Handle) -> bool {
     // SAFETY: fails cleanly on a stale handle.
     unsafe { IsIconic(hwnd(handle)).as_bool() }
+}
+
+fn class(handle: Handle) -> String {
+    let mut buffer = [0u16; 128];
+    // SAFETY: writes at most `buffer.len()` UTF-16 units into `buffer`.
+    let n = unsafe { GetClassNameW(hwnd(handle), &mut buffer) };
+    String::from_utf16_lossy(&buffer[..n.max(0) as usize])
+}
+
+/// Windows of the shell itself: the desktop and the taskbars. Never worth
+/// following.
+const SHELL: [&str; 4] = [
+    "Progman",
+    "WorkerW",
+    "Shell_TrayWnd",
+    "Shell_SecondaryTrayWnd",
+];
+
+/// Whether `handle` is a window `--follow` should switch to: a visible,
+/// top-level window with an area, not minimised, not part of the shell,
+/// and not `not` (the overlay).
+pub fn is_candidate(handle: Handle, not: Handle) -> bool {
+    if handle == 0 || handle == not || !is_alive(handle) || is_minimized(handle) {
+        return false;
+    }
+    // SAFETY: both accept any live handle.
+    let (visible, root) = unsafe {
+        (
+            IsWindowVisible(hwnd(handle)).as_bool(),
+            GetAncestor(hwnd(handle), GA_ROOT),
+        )
+    };
+    visible
+        && self::handle(root) == handle
+        && !SHELL.contains(&class(handle).as_str())
+        && bounds(handle).is_some()
 }
 
 pub fn foreground() -> Handle {

@@ -220,6 +220,57 @@ impl Load {
     }
 }
 
+/// A frame at least this black (as a share of its pixels) counts as blank.
+const BLANK_SHARE: f64 = 0.8;
+/// Blank frames in a row before generating stops, and frames with a
+/// picture in a row before it starts again.
+const BLANK_ENTER: u32 = 3;
+const BLANK_LEAVE: u32 = 3;
+
+/// Notices when the captured frames are blank.
+///
+/// Protected video (most paid streaming) comes back black from screen
+/// capture, by design. Shown in the overlay, those frames would cover the
+/// real video with black. A black scene in ordinary video looks the same
+/// and has nothing to generate either. So while most of each frame is
+/// black, the program steps aside: nothing is generated and the overlay
+/// hides, and the window is seen as it is.
+#[derive(Debug, Default)]
+pub struct Blank {
+    black_run: u32,
+    clear_run: u32,
+    blank: bool,
+}
+
+impl Blank {
+    pub fn new() -> Blank {
+        Blank::default()
+    }
+
+    pub fn is_blank(&self) -> bool {
+        self.blank
+    }
+
+    /// A frame of which `share` is black has arrived. Returns whether the
+    /// frames are blank now.
+    pub fn record(&mut self, share: f64) -> bool {
+        if share >= BLANK_SHARE {
+            self.black_run += 1;
+            self.clear_run = 0;
+            if self.black_run >= BLANK_ENTER {
+                self.blank = true;
+            }
+        } else {
+            self.clear_run += 1;
+            self.black_run = 0;
+            if self.clear_run >= BLANK_LEAVE {
+                self.blank = false;
+            }
+        }
+        self.blank
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -361,6 +412,23 @@ mod tests {
         while !load.record(0.05, interval) {}
         load.reset();
         assert!(!load.record(0.05, interval));
+    }
+
+    #[test]
+    fn blank_frames_stop_generating_after_a_few_and_a_picture_restarts_it() {
+        let mut blank = Blank::new();
+        // letterboxed video (bars a quarter of the frame) and a dark scene
+        // are not blank
+        assert!((0..50).all(|_| !blank.record(0.25)));
+        assert!(!blank.record(0.79));
+        // protected video, about nine tenths of the window black
+        let states: Vec<bool> = (0..5).map(|_| blank.record(0.9)).collect();
+        assert_eq!(states, [false, false, true, true, true]);
+        // one frame with a picture does not bring the overlay back
+        assert!(blank.record(0.1));
+        assert!(blank.record(0.95));
+        let states: Vec<bool> = (0..4).map(|_| blank.record(0.1)).collect();
+        assert_eq!(states, [true, true, false, false]);
     }
 
     #[test]

@@ -52,7 +52,15 @@ const RGB_TO_BGRA: Kernel = Kernel {
     local_size: [256, 1, 1],
 };
 
-pub const KERNELS: &[Kernel] = &[TO_RGB, FROM_RGB, BGRA_TO_RGB, RGB_TO_BGRA];
+/// Bindings: BGRA words, count. Push: {W, H, pitch, step, level}.
+const BGRA_BLANK: Kernel = Kernel {
+    shader: "g2-bgra-blank",
+    bindings: 2,
+    push_words: 5,
+    local_size: [256, 1, 1],
+};
+
+pub const KERNELS: &[Kernel] = &[TO_RGB, FROM_RGB, BGRA_TO_RGB, RGB_TO_BGRA, BGRA_BLANK];
 
 /// How the samples are stored.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -345,4 +353,103 @@ pub fn rgb_to_bgra_in(rgb: &Tensor, width: usize, height: usize, mem: MemClass) 
         ],
     )?;
     Ok(out)
+}
+
+/// The sampling [`black_fraction`] uses: every `BLANK_STEP`-th pixel of
+/// every `BLANK_STEP`-th row.
+pub const BLANK_STEP: usize = 4;
+
+/// The share of a BGRA8 screen frame that is black: of every
+/// [`BLANK_STEP`]-th pixel of every [`BLANK_STEP`]-th row, those whose red,
+/// green and blue are all at most `level`. `words` is laid out as for
+/// [`bgra_to_rgb`]. Reads one number back, so it waits for the GPU.
+pub fn black_fraction(
+    words: &Tensor,
+    width: usize,
+    height: usize,
+    pitch: usize,
+    level: u8,
+) -> Result<f64> {
+    if width == 0 || height == 0 || pitch < width {
+        return Err(Error::Shape(format!(
+            "black_fraction: a {width}x{height} image with pitch {pitch}"
+        )));
+    }
+    if words.dtype() != DType::I32 || words.numel() < pitch * (height - 1) + width {
+        return Err(Error::Shape(format!(
+            "black_fraction: expected int32 words covering {height} rows of pitch {pitch}, got {:?} {:?}",
+            words.dtype(),
+            words.shape()
+        )));
+    }
+    let (sw, sh) = (width.div_ceil(BLANK_STEP), height.div_ceil(BLANK_STEP));
+    let count = Tensor::full_typed(words.device(), &[1], 0.0, DType::I32)?;
+    BGRA_BLANK.launch_flat(
+        words.device(),
+        &[Arg::Tensor(words), Arg::Tensor(&count)],
+        sw * sh,
+        &[
+            dim(width, "width")?,
+            dim(height, "height")?,
+            dim(pitch, "pitch")?,
+            BLANK_STEP as u32,
+            u32::from(level),
+        ],
+    )?;
+    let bytes = count.to_bytes()?;
+    let black = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    Ok(black as f64 / (sw * sh) as f64)
+}
+
+/// [`black_fraction`] for a frame in host memory: `height` rows of `pitch`
+/// bytes of BGRA8. The same samples and the same answer.
+pub fn black_fraction_host(
+    bytes: &[u8],
+    width: usize,
+    height: usize,
+    pitch: usize,
+    level: u8,
+) -> f64 {
+    let (mut black, mut total) = (0usize, 0usize);
+    for y in (0..height).step_by(BLANK_STEP) {
+        for x in (0..width).step_by(BLANK_STEP) {
+            let px = &bytes[y * pitch + x * 4..][..3];
+            total += 1;
+            if px.iter().all(|&c| c <= level) {
+                black += 1;
+            }
+        }
+    }
+    black as f64 / total.max(1) as f64
+}
+
+#[cfg(test)]
+mod blank_tests {
+    use super::*;
+    use grilly_core::Device;
+
+    #[test]
+    fn black_fraction_counts_exactly_and_matches_the_host() {
+        let device = Device::default_device().expect("a GPU");
+        let (w, h, pitch) = (70usize, 45usize, 73usize);
+        let mut bytes = vec![0u8; h * pitch * 4];
+        // the top third bright, the rest black, and one sampled dark-grey
+        // pixel just over and one just at the level
+        for y in 0..h / 3 {
+            for x in 0..w {
+                bytes[(y * pitch + x) * 4..][..4].copy_from_slice(&[200, 120, 40, 255]);
+            }
+        }
+        bytes[(40 * pitch + 8) * 4..][..4].copy_from_slice(&[3, 0, 0, 255]);
+        bytes[(40 * pitch + 12) * 4..][..4].copy_from_slice(&[2, 2, 2, 255]);
+        let words = Tensor::from_bytes(&device, &bytes, &[h, pitch], DType::I32).unwrap();
+        let gpu = black_fraction(&words, w, h, pitch, 2).unwrap();
+        let host = black_fraction_host(&bytes, w, h, pitch * 4, 2);
+        let (sw, sh) = (w.div_ceil(BLANK_STEP), h.div_ceil(BLANK_STEP));
+        // rows 0, 4, 8, 12 are bright (h / 3 = 15); one more sample is just over
+        let bright_rows = (0..h / 3).step_by(BLANK_STEP).count();
+        let want = ((sh - bright_rows) * sw - 1) as f64 / (sw * sh) as f64;
+        assert_eq!(gpu, host);
+        assert!((gpu - want).abs() < 1e-12, "{gpu} vs {want}");
+    }
 }

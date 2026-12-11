@@ -2,7 +2,7 @@
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -22,6 +22,7 @@ use ::windows::Win32::UI::WindowsAndMessaging::{
     DestroyWindow, DispatchMessageW, GetMessageW, KillTimer, SetTimer, MSG, WM_HOTKEY, WM_TIMER,
 };
 use grilly_core::{DType, Device, Tensor};
+use grilly_video::{black_fraction, black_fraction_host};
 
 use super::bridge::{self, Ring, Slot, KEY};
 use super::capture::Capture;
@@ -30,7 +31,7 @@ use super::overlay::{Overlay, Presenter};
 use super::target::{self, hwnd, Handle};
 use super::{describe, now};
 use crate::generator::{Captured, Generator, Method};
-use crate::pacing::{Load, Pacer, Schedule, Step};
+use crate::pacing::{Blank, Load, Pacer, Schedule, Step};
 
 /// Which window to watch.
 #[derive(Clone, Debug)]
@@ -41,6 +42,9 @@ pub enum Target {
     Handle(isize),
     /// Whatever window is in front after this many seconds.
     Foreground { after_secs: u64 },
+    /// Whatever window is in front, switching when another comes to the
+    /// front.
+    Follow,
 }
 
 /// How to generate.
@@ -107,9 +111,15 @@ unsafe extern "system" fn on_console_event(_: u32) -> BOOL {
 #[derive(Default)]
 struct Shared {
     quit: AtomicBool,
-    /// The time (f64 bits) of the last generated frame: the overlay shows
-    /// only while generation is recent.
+    /// The time (f64 bits) of the last generated frame, and the target it
+    /// was generated for: the overlay shows only while generation for the
+    /// current target is recent.
     generating_at: AtomicU64,
+    generating_for: AtomicU64,
+    /// The window being watched (0 for none yet), and a count bumped each
+    /// time it changes, so the worker and presenter drop the old one's frames.
+    target: AtomicIsize,
+    target_gen: AtomicU64,
     captured: AtomicU64,
     generated: AtomicU64,
     presented: AtomicU64,
@@ -120,6 +130,9 @@ struct Shared {
     pending: AtomicUsize,
     size: AtomicU64,
     zero_copy: AtomicBool,
+    /// The captured frames are blank (protected video, or a black scene):
+    /// the overlay hides at once.
+    blank: AtomicBool,
     error: Mutex<Option<String>>,
 }
 
@@ -144,6 +157,8 @@ enum Picture {
 /// A frame for the presenter.
 struct Item {
     due: f64,
+    /// The target generation the frame belongs to.
+    gen: u64,
     picture: Picture,
     width: u32,
     height: u32,
@@ -162,6 +177,12 @@ const IDLE: f64 = 0.5;
 /// After generating was given up as too slow, it is tried again when the
 /// window changes size, or after this long.
 const RETRY: f64 = 30.0;
+/// A pixel this dark in each of red, green and blue (out of 255) counts as
+/// black for the blank-frame rule.
+const BLACK_LEVEL: u8 = 2;
+/// With --follow, a window must stay in front this long before it is
+/// followed: Alt+Tab passes others on the way.
+const SWITCH_DELAY: f64 = 0.3;
 
 fn refresh_rate() -> f64 {
     let mut mode = DEVMODEW {
@@ -178,7 +199,17 @@ fn refresh_rate() -> f64 {
 }
 
 fn resolve(target: &Target, not: Handle) -> Result<Handle, String> {
+    if let Target::Follow = target {
+        // the window in front now, if it can be followed; else the next one that can
+        let front = target::foreground();
+        return Ok(if target::is_candidate(front, not) {
+            front
+        } else {
+            0
+        });
+    }
     let found = match target {
+        Target::Follow => unreachable!(),
         Target::Handle(h) => Some(*h),
         Target::Title(text) => target::find_by_title(text, not),
         Target::Foreground { after_secs } => {
@@ -197,7 +228,6 @@ fn resolve(target: &Target, not: Handle) -> Result<Handle, String> {
 fn work(
     shared: &Shared,
     d3d: &D3d,
-    target: Handle,
     options: &Options,
     refresh: f64,
     frames: &Sender<Item>,
@@ -217,15 +247,18 @@ fn work(
     let mut ring = zero_copy.then(|| Ring::new(d3d, &device));
     let mut generator =
         Generator::new(device.clone(), method, options.factor).map_err(|e| e.to_string())?;
-    let mut capture = Capture::start(d3d, hwnd(target)).map_err(|e| describe("capture", e))?;
+    let follow = matches!(options.target, Target::Follow);
+    let mut capture: Option<Capture> = None;
+    let mut gen = u64::MAX;
     let (mut pacer, mut schedule) = (Pacer::new(refresh, options.factor), Schedule::new());
     let (mut readback, mut bytes) = (Readback::default(), Vec::new());
 
-    let send = |due: f64, picture: Picture, size: (u32, u32), generated: bool| {
+    let send = |gen: u64, due: f64, picture: Picture, size: (u32, u32), generated: bool| {
         let (width, height) = size;
         shared.pending.fetch_add(1, Ordering::SeqCst);
         let _ = frames.send(Item {
             due,
+            gen,
             picture,
             width,
             height,
@@ -241,16 +274,61 @@ fn work(
     let trace = std::env::var_os("GRILLY_LIVE_TRACE").is_some();
     let (mut traced, mut generated_at) = (0.0f64, 0.0f64);
     let mut resting: Option<((u32, u32), f64)> = None;
+    let (mut blank, mut told_blank) = (Blank::new(), false);
 
     while !shared.quit.load(Ordering::SeqCst) {
-        match capture.arrived.recv_timeout(Duration::from_millis(100)) {
+        // a new window to watch: nothing about the old one carries over
+        let now_gen = shared.target_gen.load(Ordering::SeqCst);
+        if now_gen != gen {
+            gen = now_gen;
+            capture = None;
+            generator.reset();
+            pacer.reset();
+            schedule.reset();
+            load.reset();
+            (blank, resting) = (Blank::new(), None);
+            shared.blank.store(false, Ordering::Relaxed);
+            let target = shared.target.load(Ordering::SeqCst);
+            if target != 0 {
+                match Capture::start(d3d, hwnd(target)) {
+                    Ok(started) => capture = Some(started),
+                    Err(e) if follow => {
+                        eprintln!("cannot capture {:?}: {e}", target::title(target))
+                    }
+                    Err(e) => return Err(describe("capture", e)),
+                }
+            }
+        }
+        let Some(cap) = capture.as_mut() else {
+            thread::sleep(Duration::from_millis(50));
+            continue;
+        };
+        match cap.arrived.recv_timeout(Duration::from_millis(100)) {
             Ok(()) => {}
             Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) if follow => {
+                capture = None;
+                continue;
+            }
             Err(RecvTimeoutError::Disconnected) => break,
         }
-        while let Some(frame) = capture.next().map_err(|e| describe("capture", e))? {
+        let mut lost = false;
+        loop {
+            let frame = match cap.next() {
+                Ok(Some(frame)) => frame,
+                Ok(None) => break,
+                // the window went away under us; --follow waits for the next
+                Err(_) if follow => {
+                    lost = true;
+                    break;
+                }
+                Err(e) => return Err(describe("capture", e)),
+            };
             if shared.quit.load(Ordering::SeqCst) {
                 return Ok(());
+            }
+            if shared.target_gen.load(Ordering::SeqCst) != gen {
+                break; // switched: the old window's frames are not wanted
             }
             let started = now();
             let (width, height, time) = (frame.width, frame.height, frame.time);
@@ -283,13 +361,44 @@ fn work(
                 },
             };
             // the captured frame as a tensor, read from its shared texture
-            let words = |slot: &Slot| -> Result<Tensor, String> {
-                let words =
-                    Tensor::empty_typed(&device, &[height as usize, width as usize], DType::I32)
-                        .map_err(gpu)?;
-                slot.imported.read_into(&words, KEY, KEY).map_err(gpu)?;
-                Ok(words)
+            let words = match &source {
+                Some(slot) => {
+                    let words = Tensor::empty_typed(
+                        &device,
+                        &[height as usize, width as usize],
+                        DType::I32,
+                    )
+                    .map_err(gpu)?;
+                    slot.imported.read_into(&words, KEY, KEY).map_err(gpu)?;
+                    Some(words)
+                }
+                None => None,
             };
+            // how much of it is black (this waits for the read above)
+            let black = match &words {
+                Some(words) => black_fraction(
+                    words,
+                    width as usize,
+                    height as usize,
+                    width as usize,
+                    BLACK_LEVEL,
+                )
+                .map_err(gpu)?,
+                None => {
+                    black_fraction_host(&bytes, width as usize, height as usize, pitch, BLACK_LEVEL)
+                }
+            };
+            let was_blank = blank.is_blank();
+            let is_blank = blank.record(black);
+            shared.blank.store(is_blank, Ordering::Relaxed);
+            if is_blank && !was_blank && !told_blank {
+                told_blank = true;
+                eprintln!(
+                    "the captured frames are black: protected video cannot be captured (that is \
+                     deliberate), or this is a black scene. Showing the window as it is until \
+                     there is a picture."
+                );
+            }
             let captured = Captured {
                 bytes: &bytes,
                 width: width as usize,
@@ -301,7 +410,7 @@ fn work(
                 load.reset();
             }
             let step = match pacer.on_frame(time) {
-                Step::Generate { .. } if resting.is_some() => Step::Fast,
+                Step::Generate { .. } if resting.is_some() || is_blank => Step::Fast,
                 step => step,
             };
             let mut budget = None;
@@ -309,9 +418,9 @@ fn work(
                 Step::Generate { interval } => {
                     budget = Some(interval);
                     let behind = shared.pending.load(Ordering::SeqCst) > MAX_PENDING;
-                    let (between, made) = match (&source, ring.as_mut()) {
-                        (Some(slot), Some(ring)) => {
-                            let frames = generator.push_gpu(&words(slot)?).map_err(gpu)?;
+                    let (between, made) = match (&words, ring.as_mut()) {
+                        (Some(words), Some(ring)) => {
+                            let frames = generator.push_gpu(words).map_err(gpu)?;
                             let made = frames.len();
                             let mut out = Vec::new();
                             for t in frames.iter().take(if behind { 0 } else { made }) {
@@ -346,12 +455,13 @@ fn work(
                         .fetch_add((made - shown) as u64, Ordering::Relaxed);
                     let mut due = schedule.place(ready, spacing, shown + 1).into_iter();
                     for picture in between {
-                        send(due.next().expect("one each"), picture, size, true);
+                        send(gen, due.next().expect("one each"), picture, size, true);
                         shared.generated.fetch_add(1, Ordering::Relaxed);
                     }
                     let due = due.next().expect("one each");
-                    send(due, source_picture(&bytes), size, false);
+                    send(gen, due, source_picture(&bytes), size, false);
                     if shown > 0 {
+                        shared.generating_for.store(gen, Ordering::Relaxed);
                         shared
                             .generating_at
                             .store(ready.to_bits(), Ordering::Relaxed);
@@ -361,9 +471,9 @@ fn work(
                     // nothing to pair it with, or nothing to gain: show it as it is
                     generator.reset();
                     if step == Step::Hold {
-                        match &source {
-                            Some(slot) => {
-                                generator.push_gpu(&words(slot)?).map_err(gpu)?;
+                        match &words {
+                            Some(words) => {
+                                generator.push_gpu(words).map_err(gpu)?;
                                 // the slot is handed on below; its read must have run
                                 device.synchronize().map_err(gpu)?;
                             }
@@ -372,7 +482,13 @@ fn work(
                             }
                         }
                     }
-                    send(schedule.now(now()), source_picture(&bytes), size, false);
+                    send(
+                        gen,
+                        schedule.now(now()),
+                        source_picture(&bytes),
+                        size,
+                        false,
+                    );
                 }
             }
             let work = now() - started;
@@ -407,6 +523,9 @@ fn work(
             if options.frames.is_some_and(|limit| n >= limit) {
                 shared.quit.store(true, Ordering::SeqCst);
             }
+        }
+        if lost {
+            capture = None;
         }
     }
     Ok(())
@@ -444,6 +563,9 @@ fn present(
         {
             let item = queue.pop_front().expect("checked");
             shared.pending.fetch_sub(1, Ordering::SeqCst);
+            if item.gen != shared.target_gen.load(Ordering::SeqCst) {
+                continue; // a window no longer watched
+            }
             if let Some(presenter) = presenter.as_mut() {
                 let colour = mark.then_some(if item.generated { MAGENTA } else { GREEN });
                 match &item.picture {
@@ -474,34 +596,47 @@ pub fn run(options: Options) -> Result<Summary, String> {
         let _ = SetConsoleCtrlHandler(Some(on_console_event), true);
     }
     let overlay = Overlay::create().map_err(|e| describe("overlay window", e))?;
-    let target = resolve(&options.target, overlay.window)?;
-    let title = target::title(target);
+    let follow = matches!(options.target, Target::Follow);
+    let first = resolve(&options.target, overlay.window)?;
+    let mut title = if first != 0 {
+        target::title(first)
+    } else {
+        String::new()
+    };
     let refresh = refresh_rate();
     let d3d = D3d::new().map_err(|e| describe("Direct3D", e))?;
-    let bounds = target::bounds(target).ok_or("the target window has no visible area")?;
+    let size = |t: Handle| {
+        target::bounds(t).map(|b| ((b.right - b.left) as u32, (b.bottom - b.top) as u32))
+    };
+    let initial = match size(first) {
+        Some(size) => size,
+        None if follow => (1280, 720), // the presenter resizes to the first frame
+        None => return Err("the target window has no visible area".into()),
+    };
     let presenter = if options.overlay {
-        let (w, h) = (
-            (bounds.right - bounds.left) as u32,
-            (bounds.bottom - bounds.top) as u32,
-        );
+        let (w, h) = initial;
         Some(Presenter::new(&d3d, overlay.window, w, h).map_err(|e| describe("swap chain", e))?)
     } else {
         None
     };
-    if options.verbose {
+    if options.verbose && follow {
+        eprintln!(
+            "following the window in front on a {refresh:.0} Hz display; Ctrl+Alt+G or Ctrl+C stops"
+        );
+    } else if options.verbose {
         eprintln!(
             "watching {title:?} ({}x{}) on a {refresh:.0} Hz display; Ctrl+Alt+G or Ctrl+C stops",
-            bounds.right - bounds.left,
-            bounds.bottom - bounds.top
+            initial.0, initial.1
         );
     }
 
     let shared = Arc::new(Shared::default());
+    shared.target.store(first, Ordering::SeqCst);
     let (to_presenter, from_worker) = channel();
     let worker = {
         let (shared, d3d, options) = (shared.clone(), d3d.clone(), options.clone());
         thread::spawn(move || {
-            if let Err(e) = work(&shared, &d3d, target, &options, refresh, &to_presenter) {
+            if let Err(e) = work(&shared, &d3d, &options, refresh, &to_presenter) {
                 shared.fail(e);
             }
             shared.quit.store(true, Ordering::SeqCst);
@@ -520,6 +655,8 @@ pub fn run(options: Options) -> Result<Summary, String> {
     // target and decides whether it should be seen.
     let started = now();
     let (mut visible, mut last_report, mut last_counts) = (false, started, (0u64, 0u64));
+    // with --follow: the window that has come to the front, and since when
+    let mut coming: (Handle, f64) = (0, 0.0);
     // SAFETY: a standard message loop on the thread that created the window.
     // The hotkey and timer are released before the window is destroyed.
     unsafe {
@@ -539,19 +676,53 @@ pub fn run(options: Options) -> Result<Summary, String> {
             }
             if message.message == WM_TIMER {
                 let t = now();
+                let mut target = shared.target.load(Ordering::SeqCst);
+                if follow {
+                    // switch to the window in front once it has stayed there
+                    let front = target::foreground();
+                    if front != target && target::is_candidate(front, overlay.window) {
+                        if coming.0 != front {
+                            coming = (front, t);
+                        } else if t - coming.1 >= SWITCH_DELAY {
+                            target = front;
+                            title = target::title(front);
+                            shared.target.store(front, Ordering::SeqCst);
+                            shared.target_gen.fetch_add(1, Ordering::SeqCst);
+                            overlay.show(false);
+                            visible = false;
+                            if options.verbose {
+                                eprintln!("following {title:?}");
+                            }
+                        }
+                    } else {
+                        coming = (0, 0.0);
+                    }
+                    if target != 0 && !target::is_alive(target) {
+                        target = 0;
+                        shared.target.store(0, Ordering::SeqCst);
+                        shared.target_gen.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
                 let over = options.seconds.is_some_and(|limit| t - started >= limit);
-                if over || INTERRUPTED.load(Ordering::SeqCst) || !target::is_alive(target) {
+                let gone = !follow && !target::is_alive(target);
+                if over || INTERRUPTED.load(Ordering::SeqCst) || gone {
                     shared.quit.store(true, Ordering::SeqCst);
                 }
                 if shared.quit.load(Ordering::SeqCst) {
                     let _ = KillTimer(Some(window), 1);
                     break;
                 }
-                let generating =
-                    t - f64::from_bits(shared.generating_at.load(Ordering::Relaxed)) < IDLE;
+                let generating = shared.generating_for.load(Ordering::Relaxed)
+                    == shared.target_gen.load(Ordering::SeqCst)
+                    && t - f64::from_bits(shared.generating_at.load(Ordering::Relaxed)) < IDLE;
                 let in_front = options.always_show || target::foreground() == target;
-                let want =
-                    options.overlay && generating && in_front && !target::is_minimized(target);
+                let blank = shared.blank.load(Ordering::Relaxed);
+                let want = options.overlay
+                    && target != 0
+                    && generating
+                    && !blank
+                    && in_front
+                    && !target::is_minimized(target);
                 if let Some(rect) = target::bounds(target).filter(|_| want) {
                     overlay.place(rect);
                 }

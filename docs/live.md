@@ -9,6 +9,7 @@ program being watched.
 ```sh
 cargo build --release -p grilly-live
 
+grilly-live --follow                          # whatever window is in front, switching with it
 grilly-live --title "YouTube"                 # the first window whose title contains this
 grilly-live --foreground 5                    # whatever is in front in 5 seconds
 grilly-live --title mpv --method rife --scale 0.5
@@ -69,6 +70,24 @@ other, however long each took to compute.
   and shows the window as it is, and tries again when the window changes
   size or after 30 seconds.
 
+**Following the window in front.** With `--follow` there is no fixed
+window: whatever is in front is watched, and when another window comes
+to the front and stays there for 0.3 s (Alt+Tab passes others on the
+way) the capture moves to it. Frames of the old window still queued are
+dropped, nothing about its frame rate carries over, and the overlay
+hides until frames are being generated for the new one. The desktop and
+the taskbar are never followed, and a closed window is not a reason to
+stop.
+
+**Protected video steps aside.** Protected video comes back black from
+capture (see above), and shown in the overlay those black frames would
+hide the real picture. So each captured frame is checked for how much of
+it is black (a sample of one pixel in sixteen, on the GPU). When at
+least 80% of it is black for three frames in a row, nothing is generated
+and the overlay hides at once, so the window is seen as it is; three
+frames with a picture bring it back. A black scene in ordinary video
+does the same, and loses nothing: there is nothing to generate in it.
+
 **Static content stays untouched.** A window is mostly text and
 interface that is not moving. Block matching leaves it exactly as it is.
 RIFE on its own would resample it by a fraction of a pixel and make it
@@ -121,7 +140,9 @@ ms.
 
 ## Limits
 
-- **Protected video is black**, as above.
+- **Protected video cannot be generated.** It is black to capture, as
+  above; `grilly-live` notices and leaves the window alone, so it plays
+  normally at its own rate.
 - **Picture runs behind sound.** A frame can only be generated once the
   next one has arrived, so the picture is one source frame plus the
   generation time behind: about 40 to 55 ms at 30 fps. The sound is not
@@ -139,7 +160,8 @@ ms.
   every frame, for instance. RIFE does not.
 - **Only while in front.** The overlay is topmost, so it hides whenever
   the watched window is not the foreground window (`--always-show`
-  overrides that).
+  overrides that). `--follow` makes that the point: it watches whatever
+  is in front.
 - **One window, one display.** The watched window's display is assumed to
   be the primary one when reading the refresh rate.
 - Windows 10 2004 or later. On Windows 10 the capture API draws a border
