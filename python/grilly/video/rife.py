@@ -189,9 +189,11 @@ class Rife:
     ``still`` > 0 copies, rather than warps, every pixel that is identical
     in both frames and that the network's flow moves by less than that
     many pixels. 0, the default, is the network as published. A screen
-    capture wants about 1: static text and interface would otherwise be
-    resampled by a fraction of a pixel and shimmer against the source
-    frames. On video it changes nothing worth having.
+    capture wants it: static text and interface would otherwise be
+    resampled and shimmer against the source frames. 1 is enough at
+    scale 1; scale 0.5 needs 4, as the network gives static text more
+    false motion the coarser it estimates the flow. On video it changes
+    nothing worth having.
     """
 
     #: flow scales the network's size arithmetic is exact for

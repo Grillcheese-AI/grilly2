@@ -40,6 +40,24 @@ pub fn default_weights() -> PathBuf {
 /// no further: the default, which keeps up with 1080p at 30 fps.
 const LOWEST_SCALE: f64 = 0.5;
 
+/// How far the network's flow may move a pixel that is the same in both
+/// frames before it is warped rather than copied ([`rife::Model::still`]),
+/// at flow scale `scale`, in pixels. The network gives text that is not
+/// moving flow it does not have, more the coarser the flow is estimated.
+/// Measured on rows of thin strokes beside a moving picture, and on page
+/// text rendered beside a playing video, the least that left all of it
+/// alone was 1 pixel at scale 1, 4 at 0.5 and 8 at 0.25. No more than
+/// that: a pixel that is the same in both frames because a scroll moved
+/// a stroke onto it is copied too, and 2 at scale 1 doubled the wrong
+/// pixels of a 4-pixel scroll (0.37% to 0.85%).
+fn still_pixels(scale: f64) -> f32 {
+    if scale >= 1.0 {
+        1.0
+    } else {
+        (2.0 / scale) as f32
+    }
+}
+
 /// The flow scale one step below `scale`: half of it, but not below
 /// [`LOWEST_SCALE`]. None when it is already there or below.
 fn lower(scale: f64) -> Option<f64> {
@@ -90,7 +108,7 @@ impl Method {
         })?;
         // a window is mostly text and interface that is not moving: copy it,
         // do not resample it (see rife::Model::still)
-        model.still = 1.0;
+        model.still = still_pixels(scale);
         Ok(Method::Rife {
             model: Box::new(model),
             scale,
@@ -182,11 +200,12 @@ impl Generator {
     /// changes. The next frame starts a new sequence: how far a frame is
     /// padded depends on the scale.
     pub fn lower_scale(&mut self) -> Option<f64> {
-        let Method::Rife { scale, .. } = &mut self.method else {
+        let Method::Rife { model, scale } = &mut self.method else {
             return None;
         };
         let lower = lower(*scale)?;
         *scale = lower;
+        model.still = still_pixels(lower);
         self.previous = None;
         Some(lower)
     }
@@ -196,8 +215,9 @@ impl Generator {
     /// new sequence.
     pub fn restore_scale(&mut self) -> bool {
         match (&mut self.method, self.chosen_scale) {
-            (Method::Rife { scale, .. }, Some(chosen)) if *scale != chosen => {
+            (Method::Rife { model, scale }, Some(chosen)) if *scale != chosen => {
                 *scale = chosen;
+                model.still = still_pixels(chosen);
                 self.previous = None;
                 true
             }
@@ -351,6 +371,46 @@ mod tests {
         bytes
     }
 
+    /// Rows of dark 1- and 2-pixel strokes on white, like lines of small
+    /// text: `width` x `height` BGRA, tightly packed, the same every time.
+    fn strokes(width: usize, height: usize) -> Vec<u8> {
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = |n: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % n) as usize
+        };
+        let mut grey = vec![255u8; width * height];
+        let mut dark = |x: usize, y: usize| {
+            if x < width && y < height {
+                grey[y * width + x] = 30;
+            }
+        };
+        for top in (4..height.saturating_sub(12)).step_by(16) {
+            let mut x = 2;
+            while x + 40 < width {
+                for _ in 0..2 + next(4) {
+                    // a word of glyphs, a glyph of strokes
+                    for _ in 0..2 + next(3) {
+                        match next(3) {
+                            0 => (0..10).for_each(|k| dark(x, top + k)),
+                            1 => {
+                                let y = top + next(10);
+                                (0..5).for_each(|k| dark(x + k, y));
+                            }
+                            _ => (0..8).for_each(|k| dark(x + k / 2, top + k)),
+                        }
+                        x += 2;
+                    }
+                    x += 3;
+                }
+                x += 6;
+            }
+        }
+        grey.iter().flat_map(|&v| [v, v, v, 255]).collect()
+    }
+
     fn tight(bytes: &[u8], width: usize, height: usize, pitch: usize) -> Vec<u8> {
         (0..height)
             .flat_map(|y| bytes[y * pitch..][..width * 4].to_vec())
@@ -482,6 +542,72 @@ mod tests {
         assert!(!g.restore_scale());
         assert!(push(&mut g, &a).is_empty());
         assert_eq!(push(&mut g, &b), want_full);
+    }
+
+    /// Text that is not moving comes out of a generated frame exactly as it
+    /// went in, beside a picture that is moving, at every flow scale. The
+    /// network gives such text a pixel or more of flow it does not have
+    /// (up to 3 at scale 0.5, more at 0.25); warped by that, the strokes
+    /// break up in every generated frame and the text flickers against the
+    /// frames shown as they are. Needs the RIFE weights (tools/fetch_rife.py);
+    /// without them it says so and passes.
+    #[test]
+    fn static_text_beside_motion_comes_out_exactly_as_it_went_in() {
+        let weights = default_weights();
+        if !weights.exists() {
+            eprintln!("skipped: no RIFE weights at {}", weights.display());
+            return;
+        }
+        let device = Device::default_device().expect("a GPU");
+        let mut wrong = Vec::new();
+        for (scale, w, h) in [
+            (1.0, 320, 192),
+            (0.5, 320, 192),
+            (0.5, 640, 384),
+            (0.25, 512, 256),
+        ] {
+            // the left half moves 5 pixels; the right half is text that does not
+            let half = w / 2;
+            let text = strokes(half, h);
+            let pair: Vec<Vec<u8>> = [0, 5]
+                .iter()
+                .map(|&dx| {
+                    let moving = frame(half, h, half * 4, dx);
+                    (0..h)
+                        .flat_map(|y| {
+                            let row = y * half * 4..(y + 1) * half * 4;
+                            [&moving[row.clone()], &text[row]].concat()
+                        })
+                        .collect()
+                })
+                .collect();
+            let method = Method::rife(&device, &weights, scale).unwrap();
+            let mut g = Generator::new(device.clone(), method, 2).unwrap();
+            let mut push = |bytes: &[u8]| {
+                g.push(Captured {
+                    bytes,
+                    width: w,
+                    height: h,
+                    pitch: w * 4,
+                })
+                .unwrap()
+            };
+            push(&pair[0]);
+            let between = push(&pair[1]).remove(0);
+            // the text from 32 pixels clear of the moving half
+            let changed = (0..h)
+                .flat_map(|y| (half + 32..w).map(move |x| (y * w + x) * 4))
+                .filter(|&at| between[at..at + 3] != pair[0][at..at + 3])
+                .count();
+            if changed > 0 {
+                wrong.push(format!("scale {scale} at {w}x{h}: {changed} pixels"));
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "static text changed: {}",
+            wrong.join("; ")
+        );
     }
 
     #[test]

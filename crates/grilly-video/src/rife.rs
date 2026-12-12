@@ -376,9 +376,11 @@ pub struct Model {
     /// Pixels that are identical in both frames and that the network's
     /// flows move by less than this many pixels are copied to the output
     /// instead of warped. 0, the default, is the network as published. A
-    /// captured window wants about 1: most of it is text and interface
-    /// that is not moving, and resampling it by a fraction of a pixel
-    /// makes it shimmer against the frames shown as they are.
+    /// captured window wants it: most of it is text and interface that
+    /// is not moving, and resampling it makes it shimmer against the
+    /// frames shown as they are. How much depends on the flow scale, as
+    /// the network gives static text more false motion the coarser it
+    /// estimates the flow: 1 is enough at scale 1, 0.5 needs 4.
     pub still: f32,
 }
 

@@ -108,8 +108,19 @@ does the same, and loses nothing: there is nothing to generate in it.
 interface that is not moving. Block matching leaves it exactly as it is.
 RIFE on its own would resample it by a fraction of a pixel and make it
 shimmer against the source frames, so under `grilly-live` any pixel that
-is identical in both frames, and that the network's own flow moves by
-less than a pixel, is copied instead (`rife::Model::still`).
+is identical in both frames, and that the network's own flow moves only
+a little, is copied instead (`rife::Model::still`). How little depends
+on the flow scale: the coarser the flow, the more motion the network
+gives text that has none. Measured on page text beside a playing video,
+1 pixel leaves static text alone at scale 1; at scale 0.5 it left 6% of
+the static pixels warped, the strokes visibly broken in every generated
+frame, and it takes 4. `grilly-live` uses 1 at scale 1, 4 at 0.5 and 8
+at 0.25.
+
+Scrolling text is a limit of the network rather than of this: at scale
+0.5 a slow scroll comes out wavy (10% of the pixels of a 4-pixel scroll
+off by more than 24 of 255), at scale 1 it is close to right (0.4%). Text
+that changes, a clock or subtitles, is a blend of the old and the new.
 
 Three threads do this: the main thread owns the overlay and follows the
 watched window; a worker captures and generates; a presenter shows each
