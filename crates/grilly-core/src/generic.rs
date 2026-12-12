@@ -280,6 +280,10 @@ pub enum Unary {
     Trunc,
     /// to nearest, half to even (torch.round)
     Round,
+    /// `x` where `x > 0`, else `x * a`
+    LeakyRelu,
+    /// `1` where `x > 0`, else `a`: leaky_relu's derivative
+    LeakyReluGrad,
 }
 
 /// int64 ops with broadcasting (g2-binary-int.glsl); comparisons and the

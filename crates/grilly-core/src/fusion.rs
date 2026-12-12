@@ -456,6 +456,10 @@ impl Rules {
                 let mask = self.un(Unary::ClampMask, x, a, b);
                 self.bin(Binary::Mul, g, mask)
             }
+            Unary::LeakyRelu => {
+                let slope = self.un(Unary::LeakyReluGrad, x, a, None);
+                self.bin(Binary::Mul, g, slope)
+            }
             Unary::Sin => {
                 let c = self.un(Unary::Cos, x, None, None);
                 self.bin(Binary::Mul, g, c)
@@ -476,6 +480,7 @@ impl Rules {
             | Unary::Trunc
             | Unary::Round
             | Unary::ClampMask
+            | Unary::LeakyReluGrad
             | Unary::GeluGrad
             | Unary::IsFinite
             | Unary::IsInf

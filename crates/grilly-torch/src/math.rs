@@ -278,6 +278,19 @@ pub fn unary(x: &Tensor, op: Unary, a: f32, b: f32) -> Result<Tensor> {
                 &k::unary(&s[0], Unary::GeluGrad, 0.0, 0.0)?,
             )?)])
         })?,
+        Unary::LeakyRelu => record(
+            "LeakyReluBackward0",
+            &[x],
+            o,
+            &[x],
+            false,
+            move |g, s, _| {
+                Ok(vec![Some(mul(
+                    g,
+                    &k::unary(&s[0], Unary::LeakyReluGrad, a, 0.0)?,
+                )?)])
+            },
+        )?,
         // piecewise constant: a zero gradient, as in torch
         Unary::Floor | Unary::Ceil | Unary::Trunc | Unary::Round => {
             let name = match op {
@@ -291,7 +304,12 @@ pub fn unary(x: &Tensor, op: Unary, a: f32, b: f32) -> Result<Tensor> {
             })?
         }
         // internal helpers and predicates: not differentiable
-        Unary::ClampMask | Unary::GeluGrad | Unary::IsFinite | Unary::IsInf | Unary::IsNan => {}
+        Unary::ClampMask
+        | Unary::LeakyReluGrad
+        | Unary::GeluGrad
+        | Unary::IsFinite
+        | Unary::IsInf
+        | Unary::IsNan => {}
     }
     Ok(out)
 }

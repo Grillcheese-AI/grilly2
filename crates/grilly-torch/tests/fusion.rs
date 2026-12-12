@@ -123,6 +123,7 @@ fn every_unary_and_binary_op_matches_eager() {
         (Unary::Cos, 0.0, 0.0),
         (Unary::Floor, 0.0, 0.0),
         (Unary::Round, 0.0, 0.0),
+        (Unary::LeakyRelu, 0.2, 0.0),
     ];
     for (op, a, b) in unaries {
         // op(x) + y, fused against two eager kernels
