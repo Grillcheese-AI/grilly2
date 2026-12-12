@@ -20,6 +20,8 @@
 use grilly_core::{Arg, DType, Error, Kernel, MemClass, Result, Tensor};
 
 pub mod framegen;
+pub mod h264;
+pub mod mp4;
 pub mod rife;
 
 /// Bindings: luma words, chroma words, out. Push: see g2-yuv420-to-rgb.
