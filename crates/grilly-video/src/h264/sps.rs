@@ -17,7 +17,12 @@ pub struct ScalingLists {
 
 impl Default for ScalingLists {
     fn default() -> Self {
-        ScalingLists { present: 0, use_default: 0, list4x4: [[0; 16]; 6], list8x8: [[0; 64]; 6] }
+        ScalingLists {
+            present: 0,
+            use_default: 0,
+            list4x4: [[0; 16]; 6],
+            list8x8: [[0; 64]; 6],
+        }
     }
 }
 
@@ -72,10 +77,21 @@ impl Sps {
     /// (left, top, width, height) of the picture to show (7.4.2.1.1).
     pub fn display_rect(&self) -> (u32, u32, u32, u32) {
         let (w, h) = self.coded_size();
-        let Some([l, r, t, b]) = self.crop else { return (0, 0, w, h) };
-        let (sub_w, sub_h) = if self.chroma_format_idc == 0 { (1, 1) } else { (2, 2) };
+        let Some([l, r, t, b]) = self.crop else {
+            return (0, 0, w, h);
+        };
+        let (sub_w, sub_h) = if self.chroma_format_idc == 0 {
+            (1, 1)
+        } else {
+            (2, 2)
+        };
         let (ux, uy) = (sub_w, sub_h * (2 - u32::from(self.frame_mbs_only)));
-        (l * ux, t * uy, w.saturating_sub((l + r) * ux), h.saturating_sub((t + b) * uy))
+        (
+            l * ux,
+            t * uy,
+            w.saturating_sub((l + r) * ux),
+            h.saturating_sub((t + b) * uy),
+        )
     }
 
     /// MaxFrameNum.
@@ -85,7 +101,10 @@ impl Sps {
 
     /// MaxDpbFrames for this level and size (A.3.1 item h, Table A-1).
     pub fn max_dpb_frames(&self) -> u32 {
-        let level = if self.level_idc == 11 && self.constraint_flags & 0x10 != 0 && self.profile_idc == 66 {
+        let level = if self.level_idc == 11
+            && self.constraint_flags & 0x10 != 0
+            && self.profile_idc == 66
+        {
             9 // level 1b
         } else {
             self.level_idc
@@ -106,7 +125,9 @@ impl Sps {
         };
         let (w, h) = self.coded_size();
         let frame_mbs = (w / 16) * (h / 16);
-        (max_dpb_mbs / frame_mbs.max(1)).clamp(1, 16).max(u32::from(self.max_num_ref_frames))
+        (max_dpb_mbs / frame_mbs.max(1))
+            .clamp(1, 16)
+            .max(u32::from(self.max_num_ref_frames))
     }
 
     /// How many frames may wait for output in decode order before the
@@ -130,7 +151,10 @@ impl Sps {
             ));
         }
         if self.chroma_format_idc != 1 || self.separate_colour_plane {
-            return refuse(format!("chroma_format_idc {} is not 4:2:0", self.chroma_format_idc));
+            return refuse(format!(
+                "chroma_format_idc {} is not 4:2:0",
+                self.chroma_format_idc
+            ));
         }
         if self.bit_depth_luma != 8 || self.bit_depth_chroma != 8 {
             return refuse(format!("{}-bit video is not 8-bit", self.bit_depth_luma));
@@ -193,7 +217,10 @@ fn hrd(b: &mut Bits) -> Result<()> {
 }
 
 fn vui(b: &mut Bits) -> Result<Vui> {
-    let mut v = Vui { present: true, ..Vui::default() };
+    let mut v = Vui {
+        present: true,
+        ..Vui::default()
+    };
     if b.flag()? {
         if b.u(8)? == 255 {
             b.skip(32)?; // sar_width, sar_height
@@ -254,7 +281,10 @@ pub fn parse(rbsp: &[u8]) -> Result<Sps> {
         bit_depth_chroma: 8,
         ..Sps::default()
     };
-    if matches!(s.profile_idc, 100 | 110 | 122 | 244 | 44 | 83 | 86 | 118 | 128 | 138 | 139 | 134 | 135) {
+    if matches!(
+        s.profile_idc,
+        100 | 110 | 122 | 244 | 44 | 83 | 86 | 118 | 128 | 138 | 139 | 134 | 135
+    ) {
         s.chroma_format_idc = b.ue_max(3, "chroma_format_idc")? as u8;
         if s.chroma_format_idc == 3 {
             s.separate_colour_plane = b.flag()?;

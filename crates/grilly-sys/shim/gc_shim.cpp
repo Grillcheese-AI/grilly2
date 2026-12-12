@@ -6,6 +6,7 @@
 // (see docs/boundary.md).
 
 #include "gc_shim.h"
+#include "gc_internal.h"
 
 #include <algorithm>
 #include <chrono>
@@ -410,6 +411,30 @@ void require(bool cond, const std::string& msg) {
 void requireCtx(gc_ctx* ctx) { require(ctx != nullptr, "null gc_ctx"); }
 
 }  // namespace
+
+namespace gc_internal {
+
+grilly::GrillyDevice& device(gc_ctx* ctx) {
+    requireCtx(ctx);
+    return ctx->device;
+}
+
+std::mutex& mutex(gc_ctx* ctx) {
+    requireCtx(ctx);
+    return ctx->mutex;
+}
+
+VkBuffer buffer(gc_ctx* ctx, gc_buf h, uint64_t* size) {
+    grilly::GrillyBuffer& b = ctx->lookup(h);
+    if (size) *size = b.size;
+    return b.handle;
+}
+
+bool recording(gc_ctx* ctx) { return ctx->recording; }
+
+int32_t guard(const std::function<void()>& f) { return guarded(f); }
+
+}  // namespace gc_internal
 
 extern "C" {
 

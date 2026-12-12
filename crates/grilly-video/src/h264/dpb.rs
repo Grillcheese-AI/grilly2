@@ -55,7 +55,10 @@ pub struct Dpb {
 impl Dpb {
     /// A buffer of `slots` slots (the session's maxDpbSlots).
     pub fn new(slots: u8) -> Self {
-        Dpb { slots, ..Dpb::default() }
+        Dpb {
+            slots,
+            ..Dpb::default()
+        }
     }
 
     pub fn references(&self) -> &[RefFrame] {
@@ -97,23 +100,34 @@ impl Dpb {
             1 => {
                 let offset = self.frame_num_offset(sps, h.idr, h.frame_num);
                 let n = sps.offset_for_ref_frame.len() as i64;
-                let mut abs = if n != 0 { offset + i64::from(h.frame_num) } else { 0 };
+                let mut abs = if n != 0 {
+                    offset + i64::from(h.frame_num)
+                } else {
+                    0
+                };
                 if h.nal_ref_idc == 0 && abs > 0 {
                     abs -= 1;
                 }
                 let mut expected = 0i64;
                 if abs > 0 {
-                    let per_cycle: i64 = sps.offset_for_ref_frame.iter().map(|&v| i64::from(v)).sum();
+                    let per_cycle: i64 =
+                        sps.offset_for_ref_frame.iter().map(|&v| i64::from(v)).sum();
                     let (cycle, within) = ((abs - 1) / n, (abs - 1) % n);
                     expected = cycle * per_cycle
-                        + sps.offset_for_ref_frame[..=within as usize].iter().map(|&v| i64::from(v)).sum::<i64>();
+                        + sps.offset_for_ref_frame[..=within as usize]
+                            .iter()
+                            .map(|&v| i64::from(v))
+                            .sum::<i64>();
                 }
                 if h.nal_ref_idc == 0 {
                     expected += i64::from(sps.offset_for_non_ref_pic);
                 }
                 self.prev_frame_num_offset = offset;
                 let top = (expected + i64::from(h.delta_poc[0])) as i32;
-                [top, top + sps.offset_for_top_to_bottom_field + h.delta_poc[1]]
+                [
+                    top,
+                    top + sps.offset_for_top_to_bottom_field + h.delta_poc[1],
+                ]
             }
             _ => {
                 let offset = self.frame_num_offset(sps, h.idr, h.frame_num);
@@ -168,7 +182,12 @@ impl Dpb {
             let offset = self.frame_num_offset(sps, false, unused);
             self.prev_frame_num_offset = offset;
             self.prev_frame_num = unused;
-            self.refs.push(RefFrame { slot: None, frame_num: unused, poc: [0, 0], long_term: None });
+            self.refs.push(RefFrame {
+                slot: None,
+                frame_num: unused,
+                poc: [0, 0],
+                long_term: None,
+            });
             self.prev_ref_frame_num = unused;
             self.gap_frames += 1;
             unused = (unused + 1) % max;
@@ -189,19 +208,26 @@ impl Dpb {
         }
         let poc = self.poc(sps, h);
         let taken: Vec<u8> = self.refs.iter().filter_map(|r| r.slot).collect();
-        let slot = (0..self.slots).find(|s| !taken.contains(s)).ok_or_else(|| {
-            Error::Invalid(format!(
-                "h264: no free DPB slot of {} ({} references held)",
-                self.slots,
-                self.refs.len()
-            ))
-        })?;
+        let slot = (0..self.slots)
+            .find(|s| !taken.contains(s))
+            .ok_or_else(|| {
+                Error::Invalid(format!(
+                    "h264: no free DPB slot of {} ({} references held)",
+                    self.slots,
+                    self.refs.len()
+                ))
+            })?;
         Ok(Picture {
             slot,
             frame_num: h.frame_num,
             poc,
             reference: h.nal_ref_idc != 0,
-            refs: self.refs.iter().copied().filter(|r| r.slot.is_some()).collect(),
+            refs: self
+                .refs
+                .iter()
+                .copied()
+                .filter(|r| r.slot.is_some())
+                .collect(),
         })
     }
 
@@ -281,7 +307,12 @@ impl Dpb {
         if long_term.is_none() {
             self.sliding_window(sps, frame_num);
         }
-        self.refs.push(RefFrame { slot: Some(pic.slot), frame_num, poc: pic.poc, long_term });
+        self.refs.push(RefFrame {
+            slot: Some(pic.slot),
+            frame_num,
+            poc: pic.poc,
+            long_term,
+        });
         self.prev_ref_frame_num = frame_num;
         self.prev_frame_num = frame_num;
     }
@@ -298,7 +329,11 @@ pub struct Reorder<T> {
 
 impl<T> Reorder<T> {
     pub fn new(depth: u32) -> Self {
-        Reorder { depth: depth as usize, waiting: Vec::new(), count: 0 }
+        Reorder {
+            depth: depth as usize,
+            waiting: Vec::new(),
+            count: 0,
+        }
     }
 
     fn pop(&mut self) -> Option<T> {

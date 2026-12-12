@@ -32,7 +32,9 @@ pub fn parse(rbsp: &[u8], chroma_format_idc_of: impl Fn(u8) -> Option<u8>) -> Re
     let id = b.ue_max(255, "pic_parameter_set_id")? as u8;
     let sps_id = b.ue_max(31, "seq_parameter_set_id")? as u8;
     let chroma = chroma_format_idc_of(sps_id).ok_or_else(|| {
-        Error::Invalid(format!("h264: PPS {id} names SPS {sps_id}, which has not been seen"))
+        Error::Invalid(format!(
+            "h264: PPS {id} names SPS {sps_id}, which has not been seen"
+        ))
     })?;
     let mut p = Pps {
         id,
@@ -47,8 +49,10 @@ pub fn parse(rbsp: &[u8], chroma_format_idc_of: impl Fn(u8) -> Option<u8>) -> Re
             "h264: PPS {id} has {slice_groups} slice groups (FMO), which this decoder does not take"
         )));
     }
-    p.num_ref_idx_l0_default_active = b.ue_max(31, "num_ref_idx_l0_default_active_minus1")? as u8 + 1;
-    p.num_ref_idx_l1_default_active = b.ue_max(31, "num_ref_idx_l1_default_active_minus1")? as u8 + 1;
+    p.num_ref_idx_l0_default_active =
+        b.ue_max(31, "num_ref_idx_l0_default_active_minus1")? as u8 + 1;
+    p.num_ref_idx_l1_default_active =
+        b.ue_max(31, "num_ref_idx_l1_default_active_minus1")? as u8 + 1;
     p.weighted_pred = b.flag()?;
     p.weighted_bipred_idc = b.u(2)? as u8;
     p.pic_init_qp_minus26 = b.se()?.clamp(-128, 127) as i8;
@@ -61,7 +65,15 @@ pub fn parse(rbsp: &[u8], chroma_format_idc_of: impl Fn(u8) -> Option<u8>) -> Re
     if b.more_rbsp_data() {
         p.transform_8x8_mode = b.flag()?;
         if b.flag()? {
-            let eights = if p.transform_8x8_mode { if chroma != 3 { 2 } else { 6 } } else { 0 };
+            let eights = if p.transform_8x8_mode {
+                if chroma != 3 {
+                    2
+                } else {
+                    6
+                }
+            } else {
+                0
+            };
             p.scaling = Some(read_scaling(&mut b, 6 + eights)?);
         }
         p.second_chroma_qp_index_offset = b.se()?.clamp(-12, 12) as i8;

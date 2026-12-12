@@ -19,6 +19,7 @@
 
 use grilly_core::{Arg, DType, Error, Kernel, MemClass, Result, Tensor};
 
+pub mod decode;
 pub mod framegen;
 pub mod h264;
 pub mod mp4;

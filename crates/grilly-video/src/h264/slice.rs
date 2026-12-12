@@ -69,7 +69,11 @@ fn skip_list_modification(b: &mut Bits) -> Result<()> {
                     b.ue()?;
                 }
                 3 => break,
-                v => return Err(Error::Invalid(format!("h264: modification_of_pic_nums_idc {v}"))),
+                v => {
+                    return Err(Error::Invalid(format!(
+                        "h264: modification_of_pic_nums_idc {v}"
+                    )))
+                }
             }
         }
     }
@@ -115,8 +119,12 @@ pub fn parse<'a>(
     let pps_id = b.ue_max(255, "pic_parameter_set_id")? as u8;
     let pps = pps_of(pps_id)
         .ok_or_else(|| Error::Invalid(format!("h264: a slice names PPS {pps_id}, not seen")))?;
-    let sps = sps_of(pps.sps_id)
-        .ok_or_else(|| Error::Invalid(format!("h264: PPS {pps_id} names SPS {}, not seen", pps.sps_id)))?;
+    let sps = sps_of(pps.sps_id).ok_or_else(|| {
+        Error::Invalid(format!(
+            "h264: PPS {pps_id} names SPS {}, not seen",
+            pps.sps_id
+        ))
+    })?;
     if sps.separate_colour_plane {
         b.skip(2)?;
     }
@@ -135,7 +143,9 @@ pub fn parse<'a>(
         marking: Marking::default(),
     };
     if !sps.frame_mbs_only && b.flag()? {
-        return Err(Error::Invalid("h264: field pictures (interlaced) are out of scope".into()));
+        return Err(Error::Invalid(
+            "h264: field pictures (interlaced) are out of scope".into(),
+        ));
     }
     if idr {
         h.idr_pic_id = b.ue_max(65535, "idr_pic_id")?;
@@ -153,13 +163,17 @@ pub fn parse<'a>(
         }
     }
     if pps.redundant_pic_cnt_present && b.ue()? > 0 {
-        return Err(Error::Invalid("h264: redundant pictures are not taken".into()));
+        return Err(Error::Invalid(
+            "h264: redundant pictures are not taken".into(),
+        ));
     }
     if kind == SliceKind::B {
         b.skip(1)?; // direct_spatial_mv_pred_flag
     }
-    let (mut l0, mut l1) =
-        (u32::from(pps.num_ref_idx_l0_default_active), u32::from(pps.num_ref_idx_l1_default_active));
+    let (mut l0, mut l1) = (
+        u32::from(pps.num_ref_idx_l0_default_active),
+        u32::from(pps.num_ref_idx_l1_default_active),
+    );
     if kind != SliceKind::I && b.flag()? {
         l0 = b.ue_max(31, "num_ref_idx_l0_active_minus1")? + 1;
         if kind == SliceKind::B {
@@ -172,7 +186,9 @@ pub fn parse<'a>(
             skip_list_modification(&mut b)?;
         }
     }
-    if (pps.weighted_pred && kind == SliceKind::P) || (pps.weighted_bipred_idc == 1 && kind == SliceKind::B) {
+    if (pps.weighted_pred && kind == SliceKind::P)
+        || (pps.weighted_bipred_idc == 1 && kind == SliceKind::B)
+    {
         b.ue()?; // luma_log2_weight_denom
         let chroma = sps.chroma_format_idc != 0;
         if chroma {
@@ -201,7 +217,11 @@ pub fn parse<'a>(
                     4 => Mmco::MaxLong(b.ue()?),
                     5 => Mmco::ForgetAll,
                     6 => Mmco::CurrentToLong(b.ue()?),
-                    v => return Err(Error::Invalid(format!("h264: memory_management_control_operation {v}"))),
+                    v => {
+                        return Err(Error::Invalid(format!(
+                            "h264: memory_management_control_operation {v}"
+                        )))
+                    }
                 };
                 ops.push(op);
                 if ops.len() > 66 {

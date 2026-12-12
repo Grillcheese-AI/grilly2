@@ -79,7 +79,10 @@ impl Parser {
                 params.add(nal)?;
             }
         }
-        Ok(Parser { params, length_size: avcc.length_size })
+        Ok(Parser {
+            params,
+            length_size: avcc.length_size,
+        })
     }
 
     /// The access unit in one sample; None if it holds no slice.
@@ -92,7 +95,13 @@ impl Parser {
                 1 | 5 => {
                     let rbsp = bits::rbsp(&nal[1..]);
                     let p = &self.params;
-                    let h = slice::parse(&rbsp, kind, ref_idc, |id| p.pps.get(&id), |id| p.sps.get(&id))?;
+                    let h = slice::parse(
+                        &rbsp,
+                        kind,
+                        ref_idc,
+                        |id| p.pps.get(&id),
+                        |id| p.sps.get(&id),
+                    )?;
                     let a = acc.get_or_insert_with(|| Access {
                         sps_id: p.pps[&h.pps_id].sps_id,
                         header: h.clone(),
@@ -110,8 +119,16 @@ impl Parser {
                     a.bitstream.extend_from_slice(&[0, 0, 1]);
                     a.bitstream.extend_from_slice(nal);
                 }
-                2..=4 => return Err(Error::Invalid("h264: data partitioning is not taken".into())),
-                20 | 21 => return Err(Error::Invalid("h264: MVC / SVC streams are not taken".into())),
+                2..=4 => {
+                    return Err(Error::Invalid(
+                        "h264: data partitioning is not taken".into(),
+                    ))
+                }
+                20 | 21 => {
+                    return Err(Error::Invalid(
+                        "h264: MVC / SVC streams are not taken".into(),
+                    ))
+                }
                 _ => {} // SEI, AUD, end of sequence, filler
             }
         }
@@ -150,16 +167,32 @@ impl Sequencer {
             }
             None => 16,
         };
-        Ok(Sequencer { parser, dpb: Dpb::new(slots), reorder: Reorder::new(depth), size: None, slots })
+        Ok(Sequencer {
+            parser,
+            dpb: Dpb::new(slots),
+            reorder: Reorder::new(depth),
+            size: None,
+            slots,
+        })
     }
 
     /// Decode one sample (its frame's id is `id`) through `decode`; returns
     /// the ids of the frames now due to be shown, in display order.
-    pub fn step(&mut self, sample: &[u8], id: u64, decode: impl FnOnce(&Step) -> Result<()>) -> Result<Vec<u64>> {
-        let Some(acc) = self.parser.access(sample)? else { return Ok(Vec::new()) };
+    pub fn step(
+        &mut self,
+        sample: &[u8],
+        id: u64,
+        decode: impl FnOnce(&Step) -> Result<()>,
+    ) -> Result<Vec<u64>> {
+        let Some(acc) = self.parser.access(sample)? else {
+            return Ok(Vec::new());
+        };
         let p = &self.parser.params;
         let pps = &p.pps[&acc.header.pps_id];
-        let sps = p.sps.get(&acc.sps_id).ok_or_else(|| Error::Invalid("h264: an unknown SPS".into()))?;
+        let sps = p
+            .sps
+            .get(&acc.sps_id)
+            .ok_or_else(|| Error::Invalid("h264: an unknown SPS".into()))?;
         sps.check_supported()?;
         let size = sps.coded_size();
         if *self.size.get_or_insert(size) != size {
@@ -175,7 +208,13 @@ impl Sequencer {
             )));
         }
         let mut pic = self.dpb.begin(sps, &acc.header)?;
-        decode(&Step { access: &acc, picture: &pic, sps, pps, params: p })?;
+        decode(&Step {
+            access: &acc,
+            picture: &pic,
+            sps,
+            pps,
+            params: p,
+        })?;
         let sps = sps.clone();
         self.dpb.finish(&sps, &acc.header, &mut pic);
         let flush = acc.header.idr || acc.header.has_mmco5();

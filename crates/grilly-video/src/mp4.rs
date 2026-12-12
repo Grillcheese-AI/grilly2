@@ -68,9 +68,15 @@ fn boxes(mut data: &[u8]) -> Result<Vec<Boxed<'_>>> {
             n => (8, n),
         };
         if size < header as u64 || size > data.len() as u64 {
-            return refuse(format!("box '{}' runs past its parent", String::from_utf8_lossy(&kind)));
+            return refuse(format!(
+                "box '{}' runs past its parent",
+                String::from_utf8_lossy(&kind)
+            ));
         }
-        out.push(Boxed { kind, body: &data[header..size as usize] });
+        out.push(Boxed {
+            kind,
+            body: &data[header..size as usize],
+        });
         data = &data[size as usize..];
     }
     Ok(out)
@@ -83,7 +89,10 @@ fn find<'a>(list: &'a [Boxed<'a>], kind: &[u8; 4]) -> Option<&'a Boxed<'a>> {
 fn need<'a>(list: &'a [Boxed<'a>], kind: &[u8; 4], within: &str) -> Result<&'a [u8]> {
     match find(list, kind) {
         Some(b) => Ok(b.body),
-        None => refuse(format!("no '{}' in '{within}'", String::from_utf8_lossy(kind))),
+        None => refuse(format!(
+            "no '{}' in '{within}'",
+            String::from_utf8_lossy(kind)
+        )),
     }
 }
 
@@ -140,7 +149,10 @@ fn avcc(body: &[u8]) -> Result<Avcc> {
     if length_size == 3 {
         return refuse("avcC: a 3-byte NAL length".into());
     }
-    let mut a = Avcc { length_size, ..Avcc::default() };
+    let mut a = Avcc {
+        length_size,
+        ..Avcc::default()
+    };
     for _ in 0..(c.u8()? & 31) {
         let n = usize::from(c.u16()?);
         a.sps.push(c.take(n)?.to_vec());
@@ -174,7 +186,10 @@ fn sample_entry(stsd: &[u8]) -> Result<(u32, u32, Avcc)> {
     let size = c.u32()? as usize;
     let kind: [u8; 4] = c.take(4)?.try_into().unwrap();
     if &kind != b"avc1" && &kind != b"avc3" {
-        return refuse(format!("the video is {}, not H.264 ('avc1')", codec_name(&kind)));
+        return refuse(format!(
+            "the video is {}, not H.264 ('avc1')",
+            codec_name(&kind)
+        ));
     }
     let entry = c.take(size.saturating_sub(8))?;
     // VisualSampleEntry: 6 reserved, 2 index, 16 pre-defined, then size
@@ -186,7 +201,10 @@ fn sample_entry(stsd: &[u8]) -> Result<(u32, u32, Avcc)> {
     let inner = boxes(&entry[78..])?;
     let a = match find(&inner, b"avcC") {
         Some(b) => avcc(b.body)?,
-        None if &kind == b"avc3" => Avcc { length_size: 4, ..Avcc::default() },
+        None if &kind == b"avc3" => Avcc {
+            length_size: 4,
+            ..Avcc::default()
+        },
         None => return refuse("avc1 without avcC".into()),
     };
     Ok((w, h, a))
@@ -194,9 +212,13 @@ fn sample_entry(stsd: &[u8]) -> Result<(u32, u32, Avcc)> {
 
 /// The edit list's start (media time of the first real edit), if any.
 fn edit_start(trak: &[Boxed]) -> Result<i64> {
-    let Some(edts) = find(trak, b"edts") else { return Ok(0) };
+    let Some(edts) = find(trak, b"edts") else {
+        return Ok(0);
+    };
     let inner = boxes(edts.body)?;
-    let Some(elst) = find(&inner, b"elst") else { return Ok(0) };
+    let Some(elst) = find(&inner, b"elst") else {
+        return Ok(0);
+    };
     let mut c = Cur::new(elst.body);
     let v = c.full()?;
     for _ in 0..c.count(if v == 1 { 20 } else { 12 })? {
@@ -233,7 +255,9 @@ fn samples(stbl: &[Boxed], shift: i64) -> Result<Vec<Sample>> {
     let chunks: Vec<u64> = if let Some(b) = find(stbl, b"stco") {
         let mut c = Cur::new(b.body);
         c.full()?;
-        (0..c.count(4)?).map(|_| c.u32().map(u64::from)).collect::<Result<_>>()?
+        (0..c.count(4)?)
+            .map(|_| c.u32().map(u64::from))
+            .collect::<Result<_>>()?
     } else {
         let mut c = Cur::new(need(stbl, b"co64", "stbl")?);
         c.full()?;
@@ -253,7 +277,11 @@ fn samples(stbl: &[Boxed], shift: i64) -> Result<Vec<Sample>> {
     let mut offsets = Vec::with_capacity(n);
     for (ci, &base) in chunks.iter().enumerate() {
         let chunk = ci as u32 + 1;
-        let per = stsc.iter().rev().find(|(f, _)| *f <= chunk).map_or(0, |e| e.1);
+        let per = stsc
+            .iter()
+            .rev()
+            .find(|(f, _)| *f <= chunk)
+            .map_or(0, |e| e.1);
         let mut at = base;
         for _ in 0..per {
             if offsets.len() == n {
@@ -264,7 +292,10 @@ fn samples(stbl: &[Boxed], shift: i64) -> Result<Vec<Sample>> {
         }
     }
     if offsets.len() != n {
-        return refuse(format!("the chunk tables place {} of {n} samples", offsets.len()));
+        return refuse(format!(
+            "the chunk tables place {} of {n} samples",
+            offsets.len()
+        ));
     }
     // times
     let mut c = Cur::new(need(stbl, b"stts", "stbl")?);
@@ -287,7 +318,11 @@ fn samples(stbl: &[Boxed], shift: i64) -> Result<Vec<Sample>> {
         for _ in 0..c.count(8)? {
             let count = c.u32()?;
             let raw = c.u32()?;
-            let off = if v == 0 { i64::from(raw) } else { i64::from(raw as i32) };
+            let off = if v == 0 {
+                i64::from(raw)
+            } else {
+                i64::from(raw as i32)
+            };
             for _ in 0..count {
                 if i < n {
                     cts[i] = off;
@@ -310,7 +345,9 @@ fn samples(stbl: &[Boxed], shift: i64) -> Result<Vec<Sample>> {
             size: sizes[i],
             dts: dts[i],
             pts: dts[i] + cts[i] - shift,
-            sync: sync.as_ref().map_or(true, |s| s.binary_search(&(i as u32 + 1)).is_ok()),
+            sync: sync
+                .as_ref()
+                .map_or(true, |s| s.binary_search(&(i as u32 + 1)).is_ok()),
         })
         .collect())
 }
@@ -336,7 +373,8 @@ pub fn open(path: &Path) -> Result<(File, Track)> {
             0 => (8, len - pos),
             n => (8, n),
         };
-        if pos == 0 && &kind != b"ftyp" && &kind != b"moov" && &kind != b"mdat" && &kind != b"free" {
+        if pos == 0 && &kind != b"ftyp" && &kind != b"moov" && &kind != b"mdat" && &kind != b"free"
+        {
             return refuse("not an ISO BMFF (MP4) file".into());
         }
         if size < header {
@@ -354,7 +392,9 @@ pub fn open(path: &Path) -> Result<(File, Track)> {
         }
         pos += size;
     }
-    let Some(moov) = moov else { return refuse("no 'moov' box".into()) };
+    let Some(moov) = moov else {
+        return refuse("no 'moov' box".into());
+    };
     let top = boxes(&moov)?;
     if find(&top, b"mvex").is_some() {
         return refuse("fragmented MP4 ('mvex') is not read here".into());
@@ -374,7 +414,16 @@ pub fn open(path: &Path) -> Result<(File, Track)> {
         let stbl = boxes(need(&minf, b"stbl", "minf")?)?;
         let (width, height, avcc) = sample_entry(need(&stbl, b"stsd", "stbl")?)?;
         let samples = samples(&stbl, edit_start(&tb)?)?;
-        return Ok((f, Track { width, height, timescale, avcc, samples }));
+        return Ok((
+            f,
+            Track {
+                width,
+                height,
+                timescale,
+                avcc,
+                samples,
+            },
+        ));
     }
     refuse("no video track".into())
 }
@@ -393,7 +442,9 @@ pub fn nal_units(data: &[u8], length_size: usize) -> Result<Vec<&[u8]>> {
     let mut out = Vec::new();
     let mut p = 0usize;
     while p + length_size <= data.len() {
-        let n = data[p..p + length_size].iter().fold(0usize, |a, &b| (a << 8) | usize::from(b));
+        let n = data[p..p + length_size]
+            .iter()
+            .fold(0usize, |a, &b| (a << 8) | usize::from(b));
         p += length_size;
         if n == 0 || p + n > data.len() {
             return refuse(format!("a NAL unit of {n} bytes runs past its sample"));

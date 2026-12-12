@@ -40,7 +40,10 @@ impl<'a> Bits<'a> {
     }
 
     fn bit(&mut self) -> Result<u32> {
-        let byte = *self.data.get(self.pos / 8).ok_or_else(|| short("a field"))?;
+        let byte = *self
+            .data
+            .get(self.pos / 8)
+            .ok_or_else(|| short("a field"))?;
         let b = (byte >> (7 - (self.pos % 8))) & 1;
         self.pos += 1;
         Ok(u32::from(b))
@@ -65,7 +68,9 @@ impl<'a> Bits<'a> {
         while self.bit()? == 0 {
             zeros += 1;
             if zeros > 31 {
-                return Err(Error::Invalid("h264: an exp-Golomb code longer than 32 bits".into()));
+                return Err(Error::Invalid(
+                    "h264: an exp-Golomb code longer than 32 bits".into(),
+                ));
             }
         }
         let rest = u64::from(self.u(zeros)?);
@@ -75,14 +80,20 @@ impl<'a> Bits<'a> {
     /// se(v): signed exp-Golomb (9.1.1: 1, -1, 2, -2, ...).
     pub fn se(&mut self) -> Result<i32> {
         let k = i64::from(self.ue()?);
-        Ok(if k % 2 == 1 { ((k + 1) / 2) as i32 } else { (-(k / 2)) as i32 })
+        Ok(if k % 2 == 1 {
+            ((k + 1) / 2) as i32
+        } else {
+            (-(k / 2)) as i32
+        })
     }
 
     /// ue(v) that must not exceed `max`, named for the error.
     pub fn ue_max(&mut self, max: u32, what: &str) -> Result<u32> {
         let v = self.ue()?;
         if v > max {
-            return Err(Error::Invalid(format!("h264: {what} is {v}, above its limit {max}")));
+            return Err(Error::Invalid(format!(
+                "h264: {what} is {v}, above its limit {max}"
+            )));
         }
         Ok(v)
     }
@@ -119,7 +130,10 @@ mod tests {
 
     #[test]
     fn emulation_prevention_is_removed() {
-        assert_eq!(rbsp(&[0, 0, 3, 1, 0, 0, 3, 0, 7]), vec![0, 0, 1, 0, 0, 0, 7]);
+        assert_eq!(
+            rbsp(&[0, 0, 3, 1, 0, 0, 3, 0, 7]),
+            vec![0, 0, 1, 0, 0, 0, 7]
+        );
         // a 0x03 not after two zeros stays
         assert_eq!(rbsp(&[0, 3, 0, 0, 3]), vec![0, 3, 0, 0]);
     }
