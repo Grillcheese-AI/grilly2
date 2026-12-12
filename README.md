@@ -159,6 +159,23 @@ Sparse block codes (IBM NVSA) and, in `grilly.vsa.packed`, binary
 hypervectors 32 bits to a word. They are different algebras over different
 dtypes and do not accept each other's vectors.
 
+`grilly.video` puts video frames on the GPU. It converts a hardware
+decoder's 4:2:0 planes (NV12, P010) to the (3, H, W) RGB tensors image
+models take, and back. It generates in-between frames by motion
+compensation (6.4 ms per 1080p frame on an RX 6750 XT), and with PyAV it
+decodes and encodes files:
+
+```python
+from grilly import video
+
+for rgb in video.decode("clip.mp4"):           # pip install grilly2[video]
+    ...
+frames_60 = video.generate(video.decode("clip_30fps.mp4"), factor=2)   # frame generation
+```
+
+`docs/video.md` has the conventions, and the plan for frame generation and
+for taking frames from Windows players.
+
 ## Coming from grilly v1
 
 grilly2 replaces v1 under the **same import name, a different distribution**:

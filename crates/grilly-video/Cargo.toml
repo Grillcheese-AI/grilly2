@@ -1,0 +1,9 @@
+[package]
+name = "grilly-video"
+version = "0.1.0"
+description = "Video frames on the GPU: 4:2:0 YUV (NV12, P010) to and from planar RGB tensors"
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+grilly-core = { path = "../grilly-core" }
