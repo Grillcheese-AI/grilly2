@@ -13,7 +13,7 @@
 // same taps: ky = ky0 + SH*jy with ky0 = (py + PH) mod SH, and then
 // oy = a + qy - jy for the class's a-th row (qy = (py + PH - ky0) / SH).
 // That makes a class an ordinary matrix product,
-//   dx[m, c] = sum over r of A[m, r] * B[r, c],   r = (jy, jx, k),
+//   dx[m, c] = sum over r of A[m, r] * B[r, c],   r = (k, jy, jx),
 // with A gathered from gy (zero outside it) and B from the weight, tiled
 // exactly as g2-conv2d-tiled.inc tiles a convolution: tiles of 64 pixels
 // by TILE_K channels, a 4 x 4 block per invocation, chunks of TILE_R
@@ -22,7 +22,7 @@
 // At stride 2 with a 4x4 kernel each class has 2x2 taps, a quarter of the
 // kernel: the taps that miss are never visited at all.
 //
-// Summation order: ky, then kx, then k, one fma per term, bias last: the
+// Summation order: k, then ky, then kx, one fma per term, bias last: the
 // order of g2-conv2d-dgrad, which skips a tap outside gy where this
 // multiplies by zero. The two agree bit for bit on finite inputs.
 //
@@ -83,7 +83,8 @@ void main() {
     uint nkx = p.KW > kx0 ? (p.KW - kx0 + p.SW - 1u) / p.SW : 0u;
     uint qy = (p.py + p.PH - ky0) / p.SH;
     uint qx = (p.px + p.PW - kx0) / p.SW;
-    uint R = nky * nkx * kg;
+    uint ntaps = nky * nkx;
+    uint R = ntaps * kg;
 
     // the pixel this invocation gathers for A
     uint ap = tid % TM;
@@ -102,16 +103,17 @@ void main() {
         for (uint j = 0u; j < 4u; ++j) acc[i][j] = 0.0;
 
     for (uint r0 = 0u; r0 < R; r0 += TR) {
-        // r = (jy * nkx + jx) * kg + kk, decoded once and stepped
+        // r = (kk * nky + jy) * nkx + jx, decoded once and stepped (R > 0
+        // here, so ntaps and nkx are too)
         uint rr = tid / TM;
         uint r = r0 + rr;
-        uint t = r / kg;
-        uint kk = r - t * kg;
-        uint jy = nkx > 0u ? t / nkx : 0u;
+        uint kk = r / ntaps;
+        uint t = r - kk * ntaps;
+        uint jy = t / nkx;
         uint jx = t - jy * nkx;
         for (uint q = 0u; q < A_EACH; ++q) {
             float v = 0.0;
-            if (a_in && jy < nky) {
+            if (a_in && kk < kg) {
                 int oy = ay - int(jy);
                 int ox = ax - int(jx);
                 if (oy >= 0 && oy < int(p.OH) && ox >= 0 && ox < int(p.OW))
@@ -119,15 +121,15 @@ void main() {
             }
             As[rr][ap] = v;
             rr += A_STEP;
-            kk += A_STEP;
-            while (kk >= kg) { kk -= kg; ++jx; }
+            jx += A_STEP;
             while (jx >= nkx) { jx -= nkx; ++jy; }
+            while (jy >= nky) { jy -= nky; ++kk; }
         }
         // B: this invocation's tap column, for channels tid / TR, + NT / TR, ...
         uint rb = r0 + brr;
-        uint tb = rb / kg;
-        uint kb = rb - tb * kg;
-        uint jyb = nkx > 0u ? tb / nkx : 0u;
+        uint kb = rb / ntaps;
+        uint tb = rb - kb * ntaps;
+        uint jyb = tb / nkx;
         uint jxb = tb - jyb * nkx;
         uint wb = ((g * kg + kb) * cg * p.KH + (ky0 + p.SH * jyb)) * p.KW + (kx0 + p.SW * jxb);
         for (uint q = 0u; q < B_EACH; ++q) {

@@ -60,6 +60,12 @@ public:
     /// Number of dispatches recorded in current command buffer.
     uint32_t dispatchCount() const { return dispatchCount_; }
 
+    /// Extension structures for the next submission's VkSubmitInfo (its
+    /// pNext chain), such as the keyed mutexes of shared textures. They
+    /// must stay alive until that submission has been made, after which
+    /// this is cleared.
+    void setSubmitNext(const void* next) { submitNext_ = next; }
+
     bool isRecording() const { return recording_; }
     bool isPending() const { return pending_; }
     VkCommandBuffer cmdBuffer() const { return cmd_; }
@@ -72,6 +78,7 @@ private:
     bool recording_ = false;
     bool pending_ = false;
     uint32_t dispatchCount_ = 0;
+    const void* submitNext_ = nullptr;
 };
 
 }  // namespace grilly

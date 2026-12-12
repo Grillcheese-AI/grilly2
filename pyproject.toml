@@ -14,7 +14,7 @@ build-backend = "maturin"
 # it only when the import has already failed — so a working install pays
 # nothing — and `python -m grilly.doctor` reports it either way.
 name = "grilly2"
-version = "0.1.0"
+version = "0.2.0"
 description = "The torch API on Vulkan, for the GPUs torch will not train on"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -42,11 +42,15 @@ Source = "https://github.com/Grillcheese-AI/grilly2"
 Issues = "https://github.com/Grillcheese-AI/grilly2/issues"
 
 [project.optional-dependencies]
-# the reference the op tests compare against; never needed to *use* grilly
-test = ["pytest", "torch"]
-# `from grilly.huggingface import AutoTokenizer` needs a real tokenizer.
-# CLAUDE.md §11: depend on it, do not write one.
-huggingface = ["tokenizers", "safetensors"]
+# the references the tests compare against; never needed to *use* grilly.
+# transformers is the reference for the model and generation tests. Pinned
+# to what CI runs: torch 2.15 refuses flex_attention's backward on CPU and an
+# explicit mask with is_causal, so 14 comparisons have nothing to compare to.
+test = ["pytest", "torch==2.10.0", "transformers==5.5.1"]
+# `from grilly.huggingface import AutoTokenizer` needs a real tokenizer,
+# and grilly depends on Hugging Face's rather than writing its own. jinja2
+# renders chat templates (`apply_chat_template`), as it does for transformers.
+huggingface = ["tokenizers", "safetensors", "jinja2"]
 # grilly.video.decode() and encode() read and write files through PyAV
 video = ["av"]
 

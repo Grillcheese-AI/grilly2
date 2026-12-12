@@ -12,8 +12,8 @@ stages, in this order:
 |---|---|---|
 | 1 | frames on the GPU: 4:2:0 YUV to and from RGB tensors, a frame ring, file decode and encode | **done** |
 | 2 | frame generation: an in-between frame from two neighbours | **done**: motion-compensated, and learned (RIFE) ([below](#stage-2-frame-generation)) |
-| 3 | the D3D11 → Vulkan bridge: a player's frames into grilly without a CPU copy | planned |
-| 4 | capture from players: hooks in a player or browser process | last, and not in this repository |
+| 3 | the D3D11 → Vulkan bridge: a window's frames into grilly without a CPU copy | **done** for BGRA8 textures (`grilly_core::SharedTexture`), used by `grilly-live`; NV12/P010 decoder textures not yet |
+| 4 | any window, system-wide: capture it, generate, show an overlay | **done**: [`grilly-live`](live.md), by capture, not hooks |
 
 ## Stage 1: frames on the GPU
 
@@ -168,23 +168,30 @@ frames = video.generate(video.decode("clip.mp4"), 2, method="rife", model=rife)
 python -m grilly.video clip.mp4 --method rife --scale 0.5
 ```
 
-**Weights.** They are not in this repository or the package. The authors
-publish them as a torch pickle; `tools/convert_rife.py` fetches the
-archive from their Hugging Face repository (`hzwer/RIFE`), checks its
-sha256, reads it with `torch.load(weights_only=True)` (which cannot run
-code from the file) and writes safetensors into grilly's cache
+**Weights.** They are not in this repository or the package.
+`tools/fetch_rife.py` downloads them once into grilly's cache
 (`~/.cache/grilly/rife/`, or `$GRILLY_CACHE`, or the file
-`$GRILLY_RIFE_WEIGHTS` names). That needs torch once, CPU is enough:
+`$GRILLY_RIFE_WEIGHTS` names):
 
 ```sh
-pip install torch safetensors huggingface_hub
-python tools/convert_rife.py
+pip install huggingface_hub
+python tools/fetch_rife.py
 ```
+
+By default it takes `rife_v4.26.safetensors` from the Hugging Face
+repository `Comfy-Org/Frame-Interpolation` and checks its sha256: already
+safetensors, so nothing is unpickled and torch is not needed. `--source
+authors` takes the authors' own archive (`hzwer/RIFE`) instead, a torch
+pickle, read with `torch.load(weights_only=True)`, which cannot run code
+from the file. The two hold the same numbers bit for bit; they name the
+network's blocks differently (`blocks.0.` and `block0.`), and grilly
+reads both.
 
 **`scale`** is the resolution the flow is estimated at, as a fraction of
 the frame: 1.0, 0.5 or 0.25 (also 2.0 and 4.0 for small frames). The
 warp and the blend are always at full resolution. 0.5 is the usual
-setting from 1080p up, and what real time at 1080p needs on this card.
+setting from 1080p up; on this card 1.0 also keeps up with 1080p at 30
+fps, with little to spare.
 
 **How it runs.** `rife.define` is the network written once against the
 torch API. That one source builds over grilly, where it runs, and over
@@ -212,16 +219,76 @@ On the RX 6750 XT, per generated frame, frames arriving as a stream:
 | | flow at 1/2 scale | flow at full scale |
 |---|---:|---:|
 | 1920×1080, as written | 85 ms | 146 ms |
-| 1920×1080, fused | 21.1 ms | 35.7 ms |
-| 1280×720, fused | 12.3 ms | 19.1 ms |
+| 1920×1080, fused | 17.6 ms | 27.0 ms |
+| 1280×720, fused | 11.3 ms | 14.9 ms |
 
 And through the player, decoding and conversion included, frames out per
 second from a 30 fps clip (60 is real time):
 
 | | RIFE, 1/2 scale | RIFE, full scale | motion compensation |
 |---|---:|---:|---:|
-| 1920×1080 | 72 | 47 | 164 |
-| 1280×720 | 129 | 82 | 313 |
+| 1920×1080 | 83 | 60 | 164 |
+| 1280×720 | 143 | 113 | 313 |
+
+**Tried and not adopted: half precision.** The usual advice for this
+card is a channel-packed FP16 convolution: four channels to an
+`f16vec4`, a direct 3x3 loop, two pixels per invocation. That shader was
+compiled as proposed and timed against the float32 tiled kernel on this
+network's layers (RX 6750 XT, per layer):
+
+| layer (3×3, C → C) | float32 tiled | FP16 packed, direct |
+|---|---:|---:|
+| 16 channels at 960×576 | 1.23 ms | 1.57 ms |
+| 32 channels at 240×144 | 0.18 ms | 0.65 ms |
+| 64 channels at 120×72 | 0.18 ms | 0.65 ms |
+| 96 channels at 60×36 | 0.17 ms | 0.18 ms |
+| 128 channels at 30×18 | 0.16 ms | 0.14 ms |
+| 192 channels at 15×9 | 0.23 ms | 0.13 ms |
+| 64 channels at 480×270 | 1.91 ms | 20.1 ms |
+
+Half precision halves the bytes a direct convolution moves, but not how
+often it moves them: every output still fetches its own inputs and
+weights from VRAM, where a tile fetches each once and shares it. It
+loses wherever the time is. It wins on the two smallest layers, where a
+tile's chunks run one after another with most of the GPU idle; a kernel
+of that shape for those layers is worth about a millisecond a frame.
+
+Half precision inside a tile was measured later, against the 3x3 patch
+kernel (`g2-conv2d-3x3`: an input patch in shared memory, read by all
+nine taps) that now runs RIFE's residual convolutions. The patch and the
+weights went to shared memory as float16, the multiply-adds became
+`f16vec4` FMAs over each chunk of 8 channels x 9 taps, and each chunk's
+sum was added to a float32 accumulator. Two float32 changes were timed
+beside it: the next chunk prefetched into registers during the current
+one, and two output rows per invocation, so each weight read feeds
+twice the multiply-adds. The eight residual convolutions of each block,
+1920x1088 at full scale, in ms:
+
+| block (channels at size) | float32 patch | half math | prefetch | two rows |
+|---|---:|---:|---:|---:|
+| 0 (192 at 30×17) | 1.60 | 1.57 | 1.58 | 1.60 |
+| 1 (128 at 60×34) | 1.35 | 1.14 | 1.18 | 2.10 |
+| 2 (96 at 120×68) | 1.99 | 2.43 | 2.58 | 2.51 |
+| 3 (64 at 240×136) | 2.96 | 3.97 | 4.14 | 3.31 |
+| 4 (32 at 480×272) | 2.74 | 3.90 | 4.25 | 3.03 |
+| whole frame | 24.9 | 27.0 | 27.8 | 26.7 |
+
+All three lose where the time is. The float32 kernel already runs the
+two large blocks at 6.5 to 7 TFLOPS, about half this card's float32
+peak, and each variant holds more registers per invocation, fewer
+workgroups fit on a compute unit, and the large layers slow down. Half
+math wins only on the small layers, where the GPU is under-filled
+anyway. None is kept.
+
+What does help the small layers is a smaller tile of the same kernel:
+16 x 4 pixels by 16 channels (`g2-conv2d-3x3-small`), taken by any 3x3
+layer the 32 x 8 x 32 tile would cover in fewer than 24 workgroups. On
+such layers it beats both the wide tile and the tiled kernel by 20 to
+30% (192 channels at 30×17: 1.35 ms for eight, against 1.65 tiled and
+1.90 wide); from 30 workgroups up the wide tile wins. In RIFE that is
+the coarsest block: 1.60 ms to 1.38, and a frame at 1080p, full scale,
+from 24.9 ms to 24.5 (stage by stage, without the encoder). A tile of 8 x 4 pixels by 16 channels, and one
+of 8 x 4 by 32, were slower than both.
 
 **Limits.**
 
@@ -237,63 +304,72 @@ second from a 30 fps clip (60 is real time):
 
 ## Stage 3: the D3D11 → Vulkan bridge
 
-Windows players present through Direct3D 11. The decoder's frames are
-D3D11 textures, NV12 or P010, and video processing and composition happen
-in D3D11. To get those frames into grilly without a round trip through
-host memory, the plan has five parts:
+Done for BGRA8, which is what Windows captures and displays.
+`grilly_core::SharedTexture` is a Direct3D 11 texture imported into
+grilly's Vulkan device: `Device::import_d3d11_texture` takes the NT
+handle of a texture created with
+`D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX`,
+and `read_into` / `write_from` record whole-image copies to and from an
+int32 tensor (one word per pixel, which `bgra_to_rgb` reads).
 
-1. **Share from D3D11.** The D3D11 side creates a texture with
-   `D3D11_RESOURCE_MISC_SHARED_NTHANDLE`, plus a shared `ID3D11Fence`. It
-   exports both as NT handles (`IDXGIResource1::CreateSharedHandle`,
-   `ID3D11Fence::CreateSharedHandle`).
-2. **Import into Vulkan.** grilly-sys imports the texture through
-   `VK_KHR_external_memory_win32` (`VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_TEXTURE_BIT`),
-   with a dedicated allocation (`VkMemoryDedicatedAllocateInfo`). It
-   imports the fence as a timeline semaphore through
-   `VK_KHR_external_semaphore_win32`.
-3. **Synchronise each frame.** Per frame, D3D11 copies the frame into the
-   shared texture and signals n. grilly waits for n, runs, and signals
-   n + 1. D3D11 waits for n + 1 on the GPU and reads the result back. The
-   CPU never blocks on any of it.
-4. **Match the adapter.** grilly must open the same adapter as the
-   player. Vulkan reports it as `VkPhysicalDeviceIDProperties::deviceLUID`,
-   DXGI as the adapter's LUID. On a machine with an integrated GPU and a
-   discrete one, the import fails unless the two match.
-5. **NV12 as an image.** An NV12 texture imports as
-   `VK_FORMAT_G8_B8R8_2PLANE_420_UNORM`, a multi-planar image. Taking the
-   frame after the video processor, as BGRA8 or RGB10A2, avoids that
-   format at first, at the cost of scaling and colour conversion already
-   having been applied.
+How it is built, in grilly-sys:
 
-This needs new pieces in grilly's GPU layer, all Windows-only. CI has no
-D3D11, so this stage is tested on the development machine:
+- **Extensions.** The device enables `VK_KHR_external_memory_win32` and
+  `VK_KHR_win32_keyed_mutex` where the driver offers them;
+  `Device::d3d11_supported` says whether it did.
+- **Import.** `vkGetPhysicalDeviceImageFormatProperties2` is asked first
+  whether a BGRA8 optimal-tiling image can be imported from a
+  `VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_TEXTURE_BIT` handle. The image is
+  then bound to the imported memory as a dedicated allocation
+  (`VkMemoryDedicatedAllocateInfo`), which a whole Direct3D texture
+  requires. It is moved out of the undefined layout once, at import, to
+  `VK_IMAGE_LAYOUT_GENERAL`, and stays there, so no later transition can
+  discard what Direct3D wrote.
+- **Images, not buffers.** Kernels read storage buffers, and an imported
+  texture has optimal tiling, so each crossing is one GPU-side copy
+  (`vkCmdCopyImageToBuffer` / `vkCmdCopyBufferToImage`). "Zero-copy"
+  means no CPU copy, not none at all.
+- **Synchronisation.** Each copy names the keyed-mutex keys this side
+  acquires and releases with. A batch that touches shared textures
+  carries `VkWin32KeyedMutexAcquireReleaseInfoKHR` on its submission: it
+  takes the mutexes when submitted (waiting up to five seconds for
+  Direct3D) and gives them back when it has run. That is simpler than a
+  shared fence and timeline semaphore, and is all a copy in each
+  direction needs.
 
-- **Interop extensions.** Today grilly creates its instance and device
-  without the external-memory and external-semaphore extensions.
-- **Images, not buffers.** grilly's kernels read storage buffers. An
-  imported texture is a `VkImage` with optimal tiling, so it is not a
-  tensor's memory. One GPU-side copy (`vkCmdCopyImageToBuffer`), or a
-  kernel that reads the image and writes a tensor, is the realistic
-  minimum. "Zero-copy" means no CPU copy, not none at all.
-- **Semaphores on submit.** A batch has to wait on and signal an
-  imported semaphore. `grilly.graphed` replays recorded commands, and
-  its submit would carry them.
+Tested by a round trip (`cargo test -p grilly-live a_shared_texture`):
+Direct3D writes a texture and Vulkan must read those bytes, Vulkan
+writes it and Direct3D must read those, at an odd size; it is clean
+under the Vulkan validation layer. What `grilly-live` gains by it is in
+[live.md](live.md#what-it-costs).
 
-## Stage 4: capture from players
+Not done: decoder textures (NV12, P010) as images of their own, which
+would let a player's video frames in before Direct3D's video processor
+converts them; and matching the adapter by LUID on a machine with two
+GPUs (grilly opens the first discrete one, Direct3D the default).
 
-To capture from players, code has to run inside each player process,
-hooking `IDXGISwapChain1::Present1` or `ID3D11VideoContext::VideoProcessorBlt`.
-That code is not a tensor framework, and it does not belong in this
-repository. These limits are known now:
+## Stage 4: any window
+
+[`grilly-live`](live.md) does this: it captures a window with Windows'
+capture API, generates between the frames it captures, and shows the
+result in a click-through overlay on top. It is a separate crate
+(`crates/grilly-live`) over this module.
+
+It captures rather than hooks. Running code inside each player, on
+`IDXGISwapChain1::Present1` or `ID3D11VideoContext::VideoProcessorBlt`,
+was the other way, and it does not survive contact with the programs
+people actually watch video in:
 
 - **AppInit_DLLs.** Windows disables AppInit_DLLs when Secure Boot is on.
 - **Chromium browsers.** Chrome and Edge block unsigned DLLs injected into
   their processes. Their video also composes through DirectComposition
   overlays that `Present1` never sees.
 - **Protected content.** DRM video (PlayReady hardware DRM, as Netflix
-  uses) never reaches a surface a hook can read.
+  uses) never reaches a surface a hook can read. It is black to capture
+  too, and stays that way.
 
-To experiment before any of that, run a player that cooperates. mpv
+For tuning a model on real content, a player that cooperates is still the
+simplest source: mpv
 (`--vo=gpu-next`) exposes its video through user shaders, and a player can
 also be fed from `grilly.video.decode`. Either is enough to tune a model
 on real content.

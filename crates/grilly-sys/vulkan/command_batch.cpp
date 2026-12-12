@@ -209,6 +209,8 @@ void CommandBatch::submitDeferred() {
 
     VkSubmitInfo submitInfo{};
     submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    submitInfo.pNext = submitNext_;
+    submitNext_ = nullptr;
     submitInfo.commandBufferCount = 1;
     submitInfo.pCommandBuffers = &cmd_;
 

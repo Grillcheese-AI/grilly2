@@ -15,7 +15,8 @@
 // result is deterministic. A tap contributes only where the stride
 // divides it; at stride 2 three of every four taps are skipped.
 //
-// Summation order: ky, then kx, then k, with fma; bias added last.
+// Summation order: k, then ky, then kx, with fma; bias added last: the
+// order g2-conv2d sums (c, ky, kx) in.
 
 layout(local_size_x = 256) in;
 #include "g2-common.glsl"
@@ -47,24 +48,25 @@ void main() {
     uint g = c / cg;
     uint cl = c - g * cg;
 
-    // taps outermost: whether a tap lands on an output position depends
-    // only on (ky, kx), so it is decided once, not once per channel
     float acc = 0.0;
-    uint k_first = g * kg;
-    for (uint ky = 0u; ky < p.KH; ++ky) {
-        int ty = int(iy + p.PH) - int(ky * p.DH);
-        if (ty < 0 || uint(ty) % p.SH != 0u) continue;
-        uint oy = uint(ty) / p.SH;
-        if (oy >= p.OH) continue;
-        for (uint kx = 0u; kx < p.KW; ++kx) {
-            int tx = int(ix + p.PW) - int(kx * p.DW);
-            if (tx < 0 || uint(tx) % p.SW != 0u) continue;
-            uint ox = uint(tx) / p.SW;
-            if (ox >= p.OW) continue;
-            uint gi = (n * p.K + k_first) * p.OH * p.OW + oy * p.OW + ox;
-            uint wi = ((k_first * cg + cl) * p.KH + ky) * p.KW + kx;
-            for (uint kk = 0u; kk < kg; ++kk)
-                acc = fma(gy[gi + kk * p.OH * p.OW], w[wi + kk * cg * p.KH * p.KW], acc);
+    for (uint kk = 0u; kk < kg; ++kk) {
+        uint k = g * kg + kk;
+        uint gk = (n * p.K + k) * p.OH;
+        uint wk = (k * cg + cl) * p.KH;
+        for (uint ky = 0u; ky < p.KH; ++ky) {
+            int ty = int(iy + p.PH) - int(ky * p.DH);
+            if (ty < 0 || uint(ty) % p.SH != 0u) continue;
+            uint oy = uint(ty) / p.SH;
+            if (oy >= p.OH) continue;
+            uint gr = (gk + oy) * p.OW;
+            uint wr = (wk + ky) * p.KW;
+            for (uint kx = 0u; kx < p.KW; ++kx) {
+                int tx = int(ix + p.PW) - int(kx * p.DW);
+                if (tx < 0 || uint(tx) % p.SW != 0u) continue;
+                uint ox = uint(tx) / p.SW;
+                if (ox >= p.OW) continue;
+                acc = fma(gy[gr + ox], w[wr + kx], acc);
+            }
         }
     }
     if (p.has_bias != 0u) acc += bias[c];

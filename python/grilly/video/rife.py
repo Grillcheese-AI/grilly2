@@ -13,8 +13,8 @@ occlusion, and any ``t`` in (0, 1) comes from one pass.
     mid = rife(a, b)                            # (3, H, W) at t = 0.5
     third = rife(a, b, 1 / 3)
 
-The weights are the authors' ``flownet.pkl`` converted to safetensors;
-``tools/convert_rife.py`` does that once (docs/video.md). They are not
+The weights are the authors' released ones as safetensors;
+``tools/fetch_rife.py`` fetches them once (docs/video.md). They are not
 part of this package.
 
 :func:`define` holds the network, written once against the torch API.
@@ -149,6 +149,18 @@ def define(torch):
     return IFNet
 
 
+def _checkpoint_name(name: str) -> str:
+    """A tensor's name as the authors' checkpoint has it. Other releases of
+    the same weights call the blocks ``blocks.0.`` where the authors'
+    file, and ``define``, say ``block0.``."""
+    head, dot, rest = name.partition(".")
+    if head == "blocks" and dot:
+        index, dot, rest = rest.partition(".")
+        if index.isdigit() and dot:
+            return f"block{index}.{rest}"
+    return name
+
+
 def default_weights() -> _Path:
     """Where :func:`load` looks when given no path: ``$GRILLY_RIFE_WEIGHTS``,
     else ``rife/rife-v4.26.safetensors`` under ``$GRILLY_CACHE`` or
@@ -166,22 +178,34 @@ class Rife:
 
     With ``fused=True`` (the default) the network runs through kernels
     that fold its elementwise work into the convolutions and into three
-    passes per block (see crates/grilly-video/src/rife.rs). The frame is
-    the plain network's, bit for bit; it only arrives sooner.
-    ``fused=False`` runs ``define``'s network as written.
+    passes per block: ``grilly_video::rife::Model``
+    (crates/grilly-video/src/rife.rs), the same code a program without
+    Python runs. The frame is the plain network's, bit for bit; it only
+    arrives sooner. ``fused=False`` runs ``define``'s network as written.
 
     The padded copy and encoder features of the two most recent frames are
     kept, so a stream pays for each frame once, not once per pair.
+
+    ``still`` > 0 copies, rather than warps, every pixel that is identical
+    in both frames and that the network's flow moves by less than that
+    many pixels. 0, the default, is the network as published. A screen
+    capture wants it: static text and interface would otherwise be
+    resampled and shimmer against the source frames. 1 is enough at
+    scale 1; scale 0.5 needs 4, as the network gives static text more
+    false motion the coarser it estimates the flow. On video it changes
+    nothing worth having.
     """
 
     #: flow scales the network's size arithmetic is exact for
     SCALES = (0.25, 0.5, 1.0, 2.0, 4.0)
 
-    def __init__(self, net, *, scale: float = 1.0, fused: bool = True):
-        self.net, self.fused = net, bool(fused)
+    def __init__(self, net, *, scale: float = 1.0, fused: bool = True, still: float = 0.0):
+        self.net, self.fused, self.still = net, bool(fused), float(still)
+        if self.still and not self.fused:
+            raise ValueError("still is part of the fused path; it needs fused=True")
         self.scale = self._check_scale(scale)
         self._frames: dict = {}       # id(frame) -> (frame, version, step, padded, features)
-        self._bases: dict = {}        # (h, w) -> (base_x, base_y, ppx, ppy)
+        self._model = None            # the fused forward pass, built on first use
 
     @classmethod
     def _check_scale(cls, scale) -> float:
@@ -237,54 +261,26 @@ class Rife:
         self._frames[id(frame)] = (frame, version, step, prepared, single, (h, w))
         return prepared, single, (h, w)
 
-    def _conv(self, x, conv, *, beta=None, residual=None, slope=0.2):
-        """``conv`` with what follows it folded in (``_C.conv2d_fused``)."""
-        from grilly import Tensor, _C
+    def _fused_model(self):
+        """The network's fused forward pass, in Rust
+        (crates/grilly-video/src/rife.rs), holding these same weights."""
+        from grilly import _C
 
-        return Tensor._wrap(_C.conv2d_fused(
-            x._t, conv.weight._t, conv.bias._t, list(conv.stride), list(conv.padding), list(conv.dilation),
-            conv.groups, None if beta is None else beta._t, None if residual is None else residual._t, slope))
+        if self._model is None:
+            state = self.net.state_dict(keep_vars=True)
+            self._model = _C.RifeModel(list(state), [v._t for v in state.values()], self.still)
+        return self._model
 
     def _encode(self, x):
-        from grilly.nn import functional as F
+        from grilly import Tensor
 
-        e = self.net.encode
-        x = self._conv(self._conv(self._conv(x, e.cnn0), e.cnn1), e.cnn2)
-        return F.conv_transpose2d(x, e.cnn3.weight, e.cnn3.bias, 2, 1)
-
-    def _base(self, h: int, w: int):
-        import grilly as g
-
-        if (h, w) not in self._bases:
-            per_pixel = _np.array([2.0 / (w - 1.0), 2.0 / (h - 1.0)], _np.float32)
-            self._bases = {(h, w): (g.from_numpy(_np.linspace(-1.0, 1.0, w, dtype=_np.float32)),
-                                    g.from_numpy(_np.linspace(-1.0, 1.0, h, dtype=_np.float32)),
-                                    float(per_pixel[0]), float(per_pixel[1]))}
-        return self._bases[(h, w)]
+        return Tensor._wrap(self._fused_model().encode(x._t))
 
     def _fused(self, pa, pb, t: float, scale: float, out_h: int, out_w: int):
-        import math
-
-        from grilly import Tensor, _C
-        from grilly.nn import functional as F
+        from grilly import Tensor
 
         (img0, f0), (img1, f1) = pa, pb
-        n, _, h, w = img0.shape
-        base_x, base_y, ppx, ppy = self._base(h, w)
-        src = _C.RifeSources(img0._t, img1._t, f0._t, f1._t, base_x._t, base_y._t, ppx, ppy)
-        net, state = self.net, None
-        for block, s in zip((net.block0, net.block1, net.block2, net.block3, net.block4), net.SCALES):
-            s = s / scale
-            hs, ws = math.floor(h * (1.0 / s)), math.floor(w * (1.0 / s))
-            x = Tensor._wrap(_C.video_rife_assemble(src, state, hs, ws, s, t))
-            for layer in block.conv0:
-                x = self._conv(x, layer[0])
-            for res in block.convblock:
-                x = self._conv(x, res.conv, beta=res.beta, residual=x)
-            last = block.lastconv[0]
-            raw = F.conv_transpose2d(x, last.weight, last.bias, 2, 1)
-            state = _C.video_rife_update(raw._t, state, h, w, s)
-        return Tensor._wrap(_C.video_rife_blend(src, state, out_h, out_w))
+        return Tensor._wrap(self._fused_model().interpolate(img0._t, f0._t, img1._t, f1._t, t, scale, out_h, out_w))
 
 
 def _pad(x, ph: int, pw: int):
@@ -299,23 +295,24 @@ def _pad(x, ph: int, pw: int):
     return x
 
 
-def load(weights=None, *, scale: float = 1.0, fused: bool = True) -> Rife:
+def load(weights=None, *, scale: float = 1.0, fused: bool = True, still: float = 0.0) -> Rife:
     """Load RIFE v4.26 from a safetensors file (default:
     :func:`default_weights`). ``scale`` is the model's default flow scale:
     0.5 estimates the flow at half resolution, which is faster and the
-    usual choice from 1080p up. ``fused`` is :class:`Rife`'s."""
+    usual choice from 1080p up. ``fused`` and ``still`` are :class:`Rife`'s."""
     import grilly as g
     from grilly.infer.safetensors import load_file
 
     path = _Path(weights) if weights is not None else default_weights()
     if not path.is_file():
         raise FileNotFoundError(
-            f"RIFE weights not found at {path}. Convert the authors' checkpoint once with "
-            "tools/convert_rife.py (see docs/video.md), or pass the path of a converted file.")
-    state = {k: v for k, v in load_file(str(path)).items() if not k.startswith(_TRAINING_ONLY)}
+            f"RIFE weights not found at {path}. Fetch them once with tools/fetch_rife.py "
+            "(see docs/video.md), or pass the path of a safetensors file of RIFE v4.26.")
+    state = {_checkpoint_name(k): v for k, v in load_file(str(path)).items()}
+    state = {k: v for k, v in state.items() if not k.startswith(_TRAINING_ONLY)}
     net = define(g)()
     net.load_state_dict(state, strict=True)
     net.eval()
     for p in net.parameters():
         p.requires_grad_(False)
-    return Rife(net, scale=scale, fused=fused)
+    return Rife(net, scale=scale, fused=fused, still=still)

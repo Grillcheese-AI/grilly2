@@ -19,6 +19,9 @@ pub struct gc_ctx {
 }
 
 pub type gc_buf = u64;
+/// A shared texture; 0 is never valid.
+#[allow(non_camel_case_types)]
+pub type gc_img = u64;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -134,6 +137,39 @@ extern "C" {
     ) -> i32;
     pub fn gc_fill(ctx: *mut gc_ctx, dst: gc_buf, offset: u64, bytes: u64, word: u32) -> i32;
     pub fn gc_submit(ctx: *mut gc_ctx) -> i32;
+
+    // Shared Direct3D 11 textures (Windows); see gc_shim.h.
+    pub fn gc_d3d11_supported(ctx: *mut gc_ctx, out: *mut u32) -> i32;
+    pub fn gc_image_import_d3d11(
+        ctx: *mut gc_ctx,
+        nt_handle: *mut c_void,
+        width: u32,
+        height: u32,
+        out: *mut gc_img,
+    ) -> i32;
+    pub fn gc_image_release(ctx: *mut gc_ctx, img: gc_img) -> i32;
+    pub fn gc_image_prepare(
+        ctx: *mut gc_ctx,
+        img: gc_img,
+        acquire_key: u64,
+        release_key: u64,
+    ) -> i32;
+    pub fn gc_image_to_buffer(
+        ctx: *mut gc_ctx,
+        img: gc_img,
+        dst: gc_buf,
+        dst_offset: u64,
+        acquire_key: u64,
+        release_key: u64,
+    ) -> i32;
+    pub fn gc_buffer_to_image(
+        ctx: *mut gc_ctx,
+        src: gc_buf,
+        src_offset: u64,
+        img: gc_img,
+        acquire_key: u64,
+        release_key: u64,
+    ) -> i32;
 }
 
 /// The message for the most recent failing `gc_*` call on this thread.

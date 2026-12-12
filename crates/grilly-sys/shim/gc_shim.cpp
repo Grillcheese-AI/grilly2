@@ -31,6 +31,20 @@
 #include "grilly/vulkan/vk_device.h"
 #include "grilly/vulkan/vk_pipeline_cache.h"
 
+#ifdef _WIN32
+// Shared Direct3D 11 textures (gc_image_*): the Win32 external-memory and
+// keyed-mutex structures.
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+
+#include <vulkan/vulkan_win32.h>
+#endif
+
 namespace {
 
 thread_local std::string g_last_error;
@@ -61,6 +75,42 @@ struct gc_ctx {
 
     std::unordered_map<gc_buf, grilly::GrillyBuffer> buffers;
     gc_buf nextHandle = 1;
+
+    // Direct3D 11 textures imported as images (gc_image_import_d3d11).
+    struct SharedImage {
+        VkImage image = VK_NULL_HANDLE;
+        VkDeviceMemory memory = VK_NULL_HANDLE;
+        uint32_t width = 0, height = 0;
+        bool prepared = false;  // has left the undefined layout
+    };
+    std::unordered_map<gc_img, SharedImage> images;
+    gc_img nextImage = 1;
+    // The keyed mutexes the open batch must hold while it runs, with the
+    // keys to acquire and release them with.
+    struct MutexUse {
+        gc_img img;
+        VkDeviceMemory memory;
+        uint64_t acquire, release;
+    };
+    std::vector<MutexUse> batchMutexes;
+
+    SharedImage& lookupImage(gc_img h) {
+        auto it = images.find(h);
+        if (it == images.end())
+            throw std::runtime_error("invalid image handle " + std::to_string(h));
+        return it->second;
+    }
+
+    // The open batch touches `h`: it must hold the texture's mutex.
+    void holdMutex(gc_img h, const SharedImage& img, uint64_t acquire, uint64_t release) {
+        for (const MutexUse& use : batchMutexes) {
+            if (use.img != h) continue;
+            if (use.acquire != acquire || use.release != release)
+                throw std::runtime_error("a shared texture is used twice in one batch with different keys");
+            return;
+        }
+        batchMutexes.push_back({h, img.memory, acquire, release});
+    }
     std::vector<grilly::GrillyBuffer> deferredRelease;
 
     // Device-local buffers freed while a batch is recording, by bucket
@@ -776,6 +826,33 @@ int32_t gc_submit(gc_ctx* ctx) {
         auto ns = [](clock::duration d) {
             return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(d).count());
         };
+        // The shared textures this batch copies to or from: it holds their
+        // keyed mutexes from submission until it has run. The arrays must
+        // outlive the vkQueueSubmit inside submitDeferred.
+        std::vector<VkDeviceMemory> mutexMemories;
+        std::vector<uint64_t> acquireKeys, releaseKeys;
+        std::vector<uint32_t> acquireTimeoutsMs;
+        for (const gc_ctx::MutexUse& use : ctx->batchMutexes) {
+            mutexMemories.push_back(use.memory);
+            acquireKeys.push_back(use.acquire);
+            releaseKeys.push_back(use.release);
+            acquireTimeoutsMs.push_back(5000);
+        }
+        ctx->batchMutexes.clear();
+#ifdef _WIN32
+        VkWin32KeyedMutexAcquireReleaseInfoKHR keyed{};
+        keyed.sType = VK_STRUCTURE_TYPE_WIN32_KEYED_MUTEX_ACQUIRE_RELEASE_INFO_KHR;
+        if (!mutexMemories.empty()) {
+            keyed.acquireCount = static_cast<uint32_t>(mutexMemories.size());
+            keyed.pAcquireSyncs = mutexMemories.data();
+            keyed.pAcquireKeys = acquireKeys.data();
+            keyed.pAcquireTimeouts = acquireTimeoutsMs.data();
+            keyed.releaseCount = keyed.acquireCount;
+            keyed.pReleaseSyncs = mutexMemories.data();
+            keyed.pReleaseKeys = releaseKeys.data();
+            ctx->batch.setSubmitNext(&keyed);
+        }
+#endif
         auto t0 = clock::now();
         ctx->batch.submitDeferred();
         auto t1 = clock::now();
@@ -802,6 +879,230 @@ int32_t gc_submit(gc_ctx* ctx) {
         // the staged copies have run, so their blocks can be filled again
         ctx->stagedBlock = 0;
         ctx->stagedUsed = 0;
+    });
+}
+
+// ── shared textures ──────────────────────────────────────────────────────
+
+int32_t gc_d3d11_supported(gc_ctx* ctx, uint32_t* out) {
+    return guarded([&] {
+        requireCtx(ctx);
+        require(out != nullptr, "null out pointer");
+#ifdef _WIN32
+        *out = ctx->device.hasExtension("VK_KHR_external_memory_win32") &&
+                       ctx->device.hasExtension("VK_KHR_win32_keyed_mutex")
+                   ? 1
+                   : 0;
+#else
+        *out = 0;
+#endif
+    });
+}
+
+int32_t gc_image_import_d3d11(gc_ctx* ctx, void* nt_handle, uint32_t width, uint32_t height,
+                              gc_img* out) {
+    return guarded([&] {
+        requireCtx(ctx);
+        require(out != nullptr && nt_handle != nullptr, "null handle or out pointer");
+        require(width > 0 && height > 0, "a shared texture needs a size");
+#ifdef _WIN32
+        std::lock_guard<std::mutex> lock(ctx->mutex);
+        require(ctx->device.hasExtension("VK_KHR_external_memory_win32") &&
+                    ctx->device.hasExtension("VK_KHR_win32_keyed_mutex"),
+                "this device cannot import Direct3D 11 textures "
+                "(VK_KHR_external_memory_win32 and VK_KHR_win32_keyed_mutex)");
+        VkDevice dev = ctx->device.device();
+        const VkExternalMemoryHandleTypeFlagBits handleType =
+            VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_TEXTURE_BIT;
+        const VkFormat format = VK_FORMAT_B8G8R8A8_UNORM;
+        const VkImageUsageFlags usage =
+            VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+
+        // Can this format, used this way, be imported from such a handle at all?
+        VkPhysicalDeviceExternalImageFormatInfo externalInfo{};
+        externalInfo.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO;
+        externalInfo.handleType = handleType;
+        VkPhysicalDeviceImageFormatInfo2 formatInfo{};
+        formatInfo.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2;
+        formatInfo.pNext = &externalInfo;
+        formatInfo.format = format;
+        formatInfo.type = VK_IMAGE_TYPE_2D;
+        formatInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
+        formatInfo.usage = usage;
+        VkExternalImageFormatProperties externalProps{};
+        externalProps.sType = VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES;
+        VkImageFormatProperties2 formatProps{};
+        formatProps.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2;
+        formatProps.pNext = &externalProps;
+        VkResult r = vkGetPhysicalDeviceImageFormatProperties2(ctx->device.physicalDevice(),
+                                                              &formatInfo, &formatProps);
+        require(r == VK_SUCCESS && (externalProps.externalMemoryProperties.externalMemoryFeatures &
+                                    VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT),
+                "this driver cannot import a BGRA8 Direct3D 11 texture");
+        require(width <= formatProps.imageFormatProperties.maxExtent.width &&
+                    height <= formatProps.imageFormatProperties.maxExtent.height,
+                "shared texture larger than the device's largest image");
+
+        VkExternalMemoryImageCreateInfo externalImage{};
+        externalImage.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO;
+        externalImage.handleTypes = handleType;
+        VkImageCreateInfo imageInfo{};
+        imageInfo.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+        imageInfo.pNext = &externalImage;
+        imageInfo.imageType = VK_IMAGE_TYPE_2D;
+        imageInfo.format = format;
+        imageInfo.extent = {width, height, 1};
+        imageInfo.mipLevels = 1;
+        imageInfo.arrayLayers = 1;
+        imageInfo.samples = VK_SAMPLE_COUNT_1_BIT;
+        imageInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
+        imageInfo.usage = usage;
+        imageInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        imageInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+
+        gc_ctx::SharedImage img;
+        img.width = width;
+        img.height = height;
+        r = vkCreateImage(dev, &imageInfo, nullptr, &img.image);
+        require(r == VK_SUCCESS, "vkCreateImage failed (VkResult=" + std::to_string(r) + ")");
+        auto fail = [&](const std::string& what, VkResult code) {
+            if (img.memory != VK_NULL_HANDLE) vkFreeMemory(dev, img.memory, nullptr);
+            vkDestroyImage(dev, img.image, nullptr);
+            throw std::runtime_error(what + " (VkResult=" + std::to_string(code) + ")");
+        };
+
+        VkMemoryRequirements reqs{};
+        vkGetImageMemoryRequirements(dev, img.image, &reqs);
+        // The memory types this handle may be imported as, when the driver says.
+        uint32_t typeBits = reqs.memoryTypeBits;
+        auto handleProps = reinterpret_cast<PFN_vkGetMemoryWin32HandlePropertiesKHR>(
+            vkGetDeviceProcAddr(dev, "vkGetMemoryWin32HandlePropertiesKHR"));
+        if (handleProps != nullptr) {
+            VkMemoryWin32HandlePropertiesKHR props{};
+            props.sType = VK_STRUCTURE_TYPE_MEMORY_WIN32_HANDLE_PROPERTIES_KHR;
+            if (handleProps(dev, handleType, static_cast<HANDLE>(nt_handle), &props) == VK_SUCCESS &&
+                (props.memoryTypeBits & typeBits) != 0) {
+                typeBits &= props.memoryTypeBits;
+            }
+        }
+        uint32_t typeIndex = 0;
+        while (typeIndex < 32 && (typeBits & (1u << typeIndex)) == 0) ++typeIndex;
+        if (typeIndex == 32) fail("no memory type for the shared texture", VK_ERROR_FORMAT_NOT_SUPPORTED);
+
+        // A Direct3D texture is imported whole, as the image's own allocation.
+        VkImportMemoryWin32HandleInfoKHR importInfo{};
+        importInfo.sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_WIN32_HANDLE_INFO_KHR;
+        importInfo.handleType = handleType;
+        importInfo.handle = static_cast<HANDLE>(nt_handle);
+        VkMemoryDedicatedAllocateInfo dedicated{};
+        dedicated.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO;
+        dedicated.pNext = &importInfo;
+        dedicated.image = img.image;
+        VkMemoryAllocateInfo allocInfo{};
+        allocInfo.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        allocInfo.pNext = &dedicated;
+        allocInfo.allocationSize = reqs.size;
+        allocInfo.memoryTypeIndex = typeIndex;
+        r = vkAllocateMemory(dev, &allocInfo, nullptr, &img.memory);
+        if (r != VK_SUCCESS) fail("importing the Direct3D 11 texture failed", r);
+        r = vkBindImageMemory(dev, img.image, img.memory, 0);
+        if (r != VK_SUCCESS) fail("vkBindImageMemory failed", r);
+
+        gc_img handle = ctx->nextImage++;
+        ctx->images.emplace(handle, img);
+        *out = handle;
+#else
+        throw std::runtime_error("Direct3D 11 textures can be imported on Windows only");
+#endif
+    });
+}
+
+int32_t gc_image_release(gc_ctx* ctx, gc_img img) {
+    return guarded([&] {
+        requireCtx(ctx);
+        std::lock_guard<std::mutex> lock(ctx->mutex);
+        require(!ctx->recording, "gc_image_release called while a batch is open");
+        gc_ctx::SharedImage shared = ctx->lookupImage(img);
+        ctx->images.erase(img);
+        vkDestroyImage(ctx->device.device(), shared.image, nullptr);
+        vkFreeMemory(ctx->device.device(), shared.memory, nullptr);
+    });
+}
+
+int32_t gc_image_prepare(gc_ctx* ctx, gc_img img, uint64_t acquire_key, uint64_t release_key) {
+    return guarded([&] {
+        requireCtx(ctx);
+        std::lock_guard<std::mutex> lock(ctx->mutex);
+        require(ctx->recording, "gc_image_prepare called without gc_begin");
+        gc_ctx::SharedImage& shared = ctx->lookupImage(img);
+        if (shared.prepared) return;
+        ctx->holdMutex(img, shared, acquire_key, release_key);
+        // GENERAL from here on: copies in either direction need no further
+        // transition, so nothing ever discards what Direct3D wrote.
+        VkImageMemoryBarrier barrier{};
+        barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        barrier.srcAccessMask = 0;
+        barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+        barrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        barrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+        barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        barrier.image = shared.image;
+        barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        vkCmdPipelineBarrier(ctx->batch.cmdBuffer(), VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                             VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
+        shared.prepared = true;
+    });
+}
+
+namespace {
+
+// The one region both copies use: the whole image, rows tight in the buffer.
+VkBufferImageCopy wholeImage(const gc_ctx::SharedImage& img, uint64_t bufferOffset) {
+    VkBufferImageCopy region{};
+    region.bufferOffset = bufferOffset;
+    region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    region.imageExtent = {img.width, img.height, 1};
+    return region;
+}
+
+gc_ctx::SharedImage& imageForCopy(gc_ctx* ctx, gc_img img, const grilly::GrillyBuffer& buf,
+                                  uint64_t offset, uint64_t acquire, uint64_t release) {
+    require(ctx->recording, "image copy recorded without gc_begin");
+    gc_ctx::SharedImage& shared = ctx->lookupImage(img);
+    require(shared.prepared, "gc_image_prepare has not been recorded for this image");
+    const uint64_t bytes = uint64_t(shared.width) * shared.height * 4;
+    require(offset % 4 == 0, "image copy offset must be a multiple of 4");
+    require(offset <= buf.size && bytes <= buf.size - offset, "image copy out of the buffer's bounds");
+    ctx->holdMutex(img, shared, acquire, release);
+    return shared;
+}
+
+}  // namespace
+
+int32_t gc_image_to_buffer(gc_ctx* ctx, gc_img img, gc_buf dst, uint64_t dst_offset,
+                           uint64_t acquire_key, uint64_t release_key) {
+    return guarded([&] {
+        requireCtx(ctx);
+        std::lock_guard<std::mutex> lock(ctx->mutex);
+        grilly::GrillyBuffer& d = ctx->lookup(dst);
+        gc_ctx::SharedImage& shared = imageForCopy(ctx, img, d, dst_offset, acquire_key, release_key);
+        VkBufferImageCopy region = wholeImage(shared, dst_offset);
+        vkCmdCopyImageToBuffer(ctx->batch.cmdBuffer(), shared.image, VK_IMAGE_LAYOUT_GENERAL,
+                               d.handle, 1, &region);
+    });
+}
+
+int32_t gc_buffer_to_image(gc_ctx* ctx, gc_buf src, uint64_t src_offset, gc_img img,
+                           uint64_t acquire_key, uint64_t release_key) {
+    return guarded([&] {
+        requireCtx(ctx);
+        std::lock_guard<std::mutex> lock(ctx->mutex);
+        grilly::GrillyBuffer& sbuf = ctx->lookup(src);
+        gc_ctx::SharedImage& shared = imageForCopy(ctx, img, sbuf, src_offset, acquire_key, release_key);
+        VkBufferImageCopy region = wholeImage(shared, src_offset);
+        vkCmdCopyBufferToImage(ctx->batch.cmdBuffer(), sbuf.handle, shared.image,
+                               VK_IMAGE_LAYOUT_GENERAL, 1, &region);
     });
 }
 

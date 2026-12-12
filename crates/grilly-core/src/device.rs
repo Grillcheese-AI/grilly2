@@ -653,3 +653,149 @@ impl std::fmt::Debug for Buffer {
         write!(f, "Buffer({} bytes)", self.bytes)
     }
 }
+
+// ── shared textures ──────────────────────────────────────────────────────
+
+/// A Direct3D 11 texture this device reads and writes in place, with no
+/// copy through system memory (Windows; see [`Device::d3d11_supported`]).
+///
+/// Kernels work on buffers, so the texture is used through whole-image
+/// copies to and from a tensor, recorded into the batch like any other
+/// command: one GPU-side copy each way, and nothing on the host.
+///
+/// Direct3D and this device own the texture in turn through its keyed
+/// mutex. Every copy names the key this side takes the mutex with and the
+/// key it gives it back with. The batch that carries the copy takes the
+/// mutex when it is submitted, waiting up to five seconds for the other
+/// side, and gives it back when it has run; the other side then acquires
+/// with that second key. A texture as created is free under key 0.
+pub struct SharedTexture {
+    device: Device,
+    handle: sys::gc_img,
+    width: u32,
+    height: u32,
+}
+
+impl Device {
+    /// Whether this device can import Direct3D 11 textures: a Windows
+    /// driver with `VK_KHR_external_memory_win32` and
+    /// `VK_KHR_win32_keyed_mutex`.
+    pub fn d3d11_supported(&self) -> bool {
+        let mut supported = 0u32;
+        let rc = unsafe { sys::gc_d3d11_supported(self.inner.ctx, &mut supported) };
+        rc == sys::GC_OK && supported != 0
+    }
+
+    /// Import a Direct3D 11 texture of `width` x `height` BGRA8 pixels.
+    ///
+    /// The texture must have been created with
+    /// `D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX`
+    /// on the same adapter as this device, and `nt_handle` is what
+    /// `IDXGIResource1::CreateSharedHandle` returned for it. The handle
+    /// stays the caller's to close; the texture is kept alive by the
+    /// import. Its keyed mutex must be free under key 0, as it is when
+    /// created, and is left that way: the import runs one small batch on
+    /// it, which may discard whatever the texture held.
+    ///
+    /// # Safety
+    /// `nt_handle` must be a live handle to such a texture, of exactly
+    /// this size and format. The driver trusts the description.
+    pub unsafe fn import_d3d11_texture(
+        &self,
+        nt_handle: *mut c_void,
+        width: u32,
+        height: u32,
+    ) -> Result<SharedTexture> {
+        let mut handle: sys::gc_img = 0;
+        check(unsafe {
+            sys::gc_image_import_d3d11(self.inner.ctx, nt_handle, width, height, &mut handle)
+        })?;
+        let texture = SharedTexture {
+            device: self.clone(),
+            handle,
+            width,
+            height,
+        };
+        // its one transition out of the undefined layout, run now
+        self.record_command(|ctx| unsafe { sys::gc_image_prepare(ctx, handle, 0, 0) })?;
+        self.synchronize()?;
+        Ok(texture)
+    }
+}
+
+impl SharedTexture {
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+
+    fn check(&self, words: &crate::Tensor, what: &str) -> Result<()> {
+        let shape = [self.height as usize, self.width as usize];
+        if words.dtype() != crate::DType::I32 || words.shape() != shape {
+            return Err(Error::Shape(format!(
+                "{what}: a {}x{} texture needs an int32 tensor of shape {shape:?}, got {:?} {:?}",
+                self.width,
+                self.height,
+                words.dtype(),
+                words.shape()
+            )));
+        }
+        if !words.device().same(&self.device) {
+            return Err(Error::Invalid(format!(
+                "{what}: the tensor lives on a different device"
+            )));
+        }
+        if self.device.capturing() {
+            return Err(Error::Invalid(format!(
+                "{what}: a shared texture cannot be part of a captured graph"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Record a copy of the texture into `words`: a (height, width) int32
+    /// tensor, one word per pixel with B in the lowest byte, which is what
+    /// `grilly_video::bgra_to_rgb` reads.
+    pub fn read_into(
+        &self,
+        words: &crate::Tensor,
+        acquire_key: u64,
+        release_key: u64,
+    ) -> Result<()> {
+        self.check(words, "SharedTexture::read_into")?;
+        let (handle, dst, offset) = (self.handle, words.storage().handle, words.byte_offset());
+        self.device.record_command(|ctx| unsafe {
+            sys::gc_image_to_buffer(ctx, handle, dst, offset, acquire_key, release_key)
+        })?;
+        words.storage().bump_version();
+        Ok(())
+    }
+
+    /// Record a copy of `words`, laid out as for [`SharedTexture::read_into`],
+    /// over the whole texture.
+    pub fn write_from(
+        &self,
+        words: &crate::Tensor,
+        acquire_key: u64,
+        release_key: u64,
+    ) -> Result<()> {
+        self.check(words, "SharedTexture::write_from")?;
+        let (handle, src, offset) = (self.handle, words.storage().handle, words.byte_offset());
+        self.device.record_command(|ctx| unsafe {
+            sys::gc_buffer_to_image(ctx, src, offset, handle, acquire_key, release_key)
+        })
+    }
+}
+
+impl Drop for SharedTexture {
+    fn drop(&mut self) {
+        // whatever was recorded against the texture runs before it goes
+        let _ = self.device.synchronize();
+        unsafe {
+            sys::gc_image_release(self.device.inner.ctx, self.handle);
+        }
+    }
+}
