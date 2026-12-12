@@ -51,9 +51,9 @@ class _Stats:
             print(f"\r{self.frames} frames out, {self.frames / now:.1f} fps", end="", file=sys.stderr, flush=True)
 
 
-def play(path, *, factor: int = 2, out=None, sink=None, block: int = 16, radius: int = 24,
-         occlusion: float = 0.3, matrix: str | None = None, stream: int = 0,
-         limit: int | None = None) -> int:
+def play(path, *, factor: int = 2, out=None, sink=None, method: str = "motion", model=None,
+         block: int = 16, radius: int = 24, occlusion: float = 0.3, matrix: str | None = None,
+         stream: int = 0, limit: int | None = None) -> int:
     """Interpolate ``path`` to ``factor`` times its frame rate.
 
     With ``out``, writes an H.264 file there. Otherwise each output frame's
@@ -61,7 +61,7 @@ def play(path, *, factor: int = 2, out=None, sink=None, block: int = 16, radius:
     passes an ffplay pipe. ``limit`` stops after that many input frames.
     Returns the number of frames produced.
     """
-    gen = FrameGenerator(factor, block=block, radius=radius, occlusion=occlusion)
+    gen = FrameGenerator(factor, method=method, model=model, block=block, radius=radius, occlusion=occlusion)
     av = _av() if out is not None else None
     container = ostream = None
     stats, count = _Stats(), 0
@@ -137,6 +137,11 @@ def main(argv=None) -> int:
     p.add_argument("path", help="input video file")
     p.add_argument("--factor", type=int, default=2, help="frame-rate multiple (default 2)")
     p.add_argument("--out", help="write an H.264 file instead of playing")
+    p.add_argument("--method", choices=["motion", "rife"], default="motion",
+                   help="motion: block matching (default, fastest); rife: the learned network")
+    p.add_argument("--weights", help="RIFE weights (safetensors); default: grilly's cache")
+    p.add_argument("--scale", type=float, default=1.0,
+                   help="RIFE flow scale: 0.5 estimates motion at half resolution, faster (default 1.0)")
     p.add_argument("--radius", type=int, default=24,
                    help="motion search radius in half-resolution pixels (default 24)")
     p.add_argument("--block", type=int, default=16, help="motion block size (default 16)")
@@ -146,8 +151,12 @@ def main(argv=None) -> int:
     p.add_argument("--limit", type=int, help="stop after this many input frames")
     a = p.parse_args(argv)
 
-    kwargs = dict(factor=a.factor, block=a.block, radius=a.radius, occlusion=a.occlusion,
-                  matrix=a.matrix, limit=a.limit)
+    model = None
+    if a.method == "rife":
+        from . import rife
+        model = rife.load(a.weights, scale=a.scale)
+    kwargs = dict(factor=a.factor, method=a.method, model=model, block=a.block, radius=a.radius,
+                  occlusion=a.occlusion, matrix=a.matrix, limit=a.limit)
     if a.out:
         n = play(a.path, out=a.out, **kwargs)
         print(f"wrote {n} frames to {a.out}", file=sys.stderr)

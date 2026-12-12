@@ -14,13 +14,19 @@
 // There is no im2col: at a video model's sizes (64 channels, 3x3, a
 // 960x540 frame) the unfolded matrix would be over a gigabyte.
 //
-// Summation order: c, then ky, then kx, with fma; bias added last. Fixed,
-// so the result is deterministic. It is not torch's order, so the two
-// agree within the bound of a dot product of length Cg*KH*KW.
+// Summation order: c, then ky, then kx, with fma. Fixed, so the result is
+// deterministic. It is not torch's order, so the two agree within the
+// bound of a dot product of length Cg*KH*KW.
 //
-// The same push block serves g2-conv2d-dgrad and g2-conv2d-wgrad, which
-// share this geometry. `conv_transpose2d` runs this kernel as its
-// input gradient.
+// Then the epilogue, by `flags`, in this order and each step rounded on
+// its own (`precise`), so it equals the separate ops bit for bit:
+//   bit 0: + bias[k]       bit 1: * scale[k]
+//   bit 2: + residual      bit 3: leaky_relu with `slope`
+// A plain convolution sets only bit 0, or nothing.
+//
+// The first 17 push words serve g2-conv2d-dgrad and g2-conv2d-wgrad too,
+// which share this geometry (their word 16 is has_bias alone).
+// `conv_transpose2d` runs this kernel as its input gradient.
 
 layout(local_size_x = 256) in;
 #include "g2-common.glsl"
@@ -29,12 +35,15 @@ layout(std430, binding = 0) readonly buffer X { float x[]; };
 layout(std430, binding = 1) readonly buffer Wt { float w[]; };
 layout(std430, binding = 2) readonly buffer B { float bias[]; };
 layout(std430, binding = 3) writeonly buffer O { float o[]; };
+layout(std430, binding = 4) readonly buffer Sc { float scale[]; };
+layout(std430, binding = 5) readonly buffer Rs { float residual[]; };
 
 layout(push_constant) uniform P {
     uint N, C, H, W;        // conv input
     uint K, OH, OW;         // conv output channels and size
     uint KH, KW, SH, SW, PH, PW, DH, DW;
-    uint G, has_bias;
+    uint G, flags;
+    float slope;
 } p;
 
 void main() {
@@ -68,6 +77,10 @@ void main() {
             }
         }
     }
-    if (p.has_bias != 0u) acc += bias[k];
-    o[i] = acc;
+    precise float v = acc;
+    if ((p.flags & 1u) != 0u) v = v + bias[k];
+    if ((p.flags & 2u) != 0u) v = v * scale[k];
+    if ((p.flags & 4u) != 0u) v = v + residual[i];
+    if ((p.flags & 8u) != 0u) v = v > 0.0 ? v : v * p.slope;
+    o[i] = v;
 }

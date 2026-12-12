@@ -143,6 +143,61 @@ fn layer_norm(
     })
 }
 
+fn conv_algo(algo: &str) -> PyResult<conv::Algo> {
+    match algo {
+        "auto" => Ok(conv::Algo::Auto),
+        "direct" => Ok(conv::Algo::Direct),
+        "tiled" => Ok(conv::Algo::Tiled),
+        other => Err(PyValueError::new_err(format!(
+            "algo must be 'auto', 'direct' or 'tiled', got {other:?}"
+        ))),
+    }
+}
+
+/// conv2d with the elementwise ops after it folded into the kernel:
+/// `leaky_relu(conv(x) * scale + residual)`, each part optional. Inference
+/// only (no autograd).
+#[pyfunction]
+#[pyo3(signature = (x, weight, bias, stride, padding, dilation, groups, scale=None, residual=None, negative_slope=None))]
+#[allow(clippy::too_many_arguments)]
+fn conv2d_fused(
+    py: Python<'_>,
+    x: &PyTensor,
+    weight: &PyTensor,
+    bias: Option<&PyTensor>,
+    stride: Vec<usize>,
+    padding: Vec<usize>,
+    dilation: Vec<usize>,
+    groups: usize,
+    scale: Option<&PyTensor>,
+    residual: Option<&PyTensor>,
+    negative_slope: Option<f32>,
+) -> PyResult<PyTensor> {
+    let (x, w, b, sc, res) = (
+        x.inner.clone(),
+        weight.inner.clone(),
+        bias.map(|t| t.inner.clone()),
+        scale.map(|t| t.inner.clone()),
+        residual.map(|t| t.inner.clone()),
+    );
+    run(py, move || {
+        conv::conv2d_fused(
+            &x,
+            &w,
+            b.as_ref(),
+            &stride,
+            &padding,
+            &dilation,
+            groups,
+            conv::Epilogue {
+                scale: sc.as_ref(),
+                residual: res.as_ref(),
+                negative_slope,
+            },
+        )
+    })
+}
+
 #[pyfunction]
 #[pyo3(signature = (x, weight, bias, stride, padding, dilation, groups, algo="auto"))]
 #[allow(clippy::too_many_arguments)]
@@ -157,16 +212,7 @@ fn conv2d(
     groups: usize,
     algo: &str,
 ) -> PyResult<PyTensor> {
-    let algo = match algo {
-        "auto" => conv::Algo::Auto,
-        "direct" => conv::Algo::Direct,
-        "tiled" => conv::Algo::Tiled,
-        other => {
-            return Err(PyValueError::new_err(format!(
-                "algo must be 'auto', 'direct' or 'tiled', got {other:?}"
-            )))
-        }
-    };
+    let algo = conv_algo(algo)?;
     let (x, w, b) = (
         x.inner.clone(),
         weight.inner.clone(),
@@ -187,7 +233,7 @@ fn conv2d(
 }
 
 #[pyfunction]
-#[pyo3(signature = (x, weight, bias, stride, padding, output_padding, groups, dilation))]
+#[pyo3(signature = (x, weight, bias, stride, padding, output_padding, groups, dilation, algo="auto"))]
 #[allow(clippy::too_many_arguments)]
 fn conv_transpose2d(
     py: Python<'_>,
@@ -199,14 +245,16 @@ fn conv_transpose2d(
     output_padding: Vec<usize>,
     groups: usize,
     dilation: Vec<usize>,
+    algo: &str,
 ) -> PyResult<PyTensor> {
+    let algo = conv_algo(algo)?;
     let (x, w, b) = (
         x.inner.clone(),
         weight.inner.clone(),
         bias.map(|t| t.inner.clone()),
     );
     run(py, move || {
-        conv::conv_transpose2d(
+        conv::conv_transpose2d_with(
             &x,
             &w,
             b.as_ref(),
@@ -215,6 +263,7 @@ fn conv_transpose2d(
             &output_padding,
             groups,
             &dilation,
+            algo,
         )
     })
 }
@@ -876,6 +925,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(gather, m)?)?;
     m.add_function(wrap_pyfunction!(rms_norm, m)?)?;
     m.add_function(wrap_pyfunction!(conv2d, m)?)?;
+    m.add_function(wrap_pyfunction!(conv2d_fused, m)?)?;
     m.add_function(wrap_pyfunction!(interpolate, m)?)?;
     m.add_function(wrap_pyfunction!(grid_sample, m)?)?;
     m.add_function(wrap_pyfunction!(conv_transpose2d, m)?)?;
