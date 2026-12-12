@@ -10,7 +10,7 @@ stages, in this order:
 
 | stage | what | status |
 |---|---|---|
-| 1 | frames on the GPU: 4:2:0 YUV to and from RGB tensors, a frame ring, file decode and encode | **done** |
+| 1 | frames on the GPU: 4:2:0 YUV to and from RGB tensors, a frame ring, file decode and encode | **done**; H.264 decoded on the card itself ([below](#decoding-on-the-card)) |
 | 2 | frame generation: an in-between frame from two neighbours | **done**: motion-compensated, and learned (RIFE) ([below](#stage-2-frame-generation)) |
 | 3 | the D3D11 → Vulkan bridge: a window's frames into grilly without a CPU copy | **done** for BGRA8 textures (`grilly_core::SharedTexture`), used by `grilly-live`; NV12/P010 decoder textures not yet |
 | 4 | any window, system-wide: capture it, generate, show an overlay | **done**: [`grilly-live`](live.md), by capture, not hooks |
@@ -34,6 +34,7 @@ video.encode(frames, "out.mp4", fps=60)       # frames: any iterable of RGB tens
 | `rgb_to_nv12(rgb)`, `rgb_to_p010(rgb)`, `rgb_to_yuv420(..., format=)` | (3, H, W) tensor | numpy planes |
 | `FrameRing(n)` | frames | the last `n`, oldest first; `stack()` gives (n, 3, H, W) |
 | `decode(path)`, `encode(frames, path, fps=)` | a file | frames, and back (needs `pip install grilly2[video]`) |
+| `decode(path, backend="vulkan")`, `HardwareDecoder(path)` | an H.264 MP4 | frames decoded by the GPU's video engine, never on the host ([below](#decoding-on-the-card)) |
 
 These are the conventions, and the decisions behind them:
 
@@ -57,6 +58,83 @@ These are the conventions, and the decisions behind them:
 - **Measured** (`tests/python/test_video.py`, against float64). YUV → RGB
   is within 0.10 of its 2e-6 bound. RGB → YUV codes match the reference
   exactly in every case tested.
+
+### Decoding on the card
+
+```python
+for rgb in video.decode("clip.mp4", backend="vulkan"):      # (3, H, W) float32, decoded by the GPU
+    ...
+d = video.HardwareDecoder("clip.mp4", every=5, first=4)      # every 5th frame from the 5th
+for rgb, seconds, index in d:                                # with its presentation time and display index
+    ...
+```
+
+The file goes to the GPU compressed. Its frames are decoded by the card's
+video engine through Vulkan Video and become RGB tensors there. Only the
+container and the stream's headers are read on the host. No FFmpeg,
+PyAV or OpenCV is involved. Rust: `grilly_video::decode::H264Decoder`.
+
+- **What it reads:** H.264 in MP4 (`avc1`/`avc3`, progressive ISO BMFF),
+  Baseline, Main and High, 8-bit 4:2:0, progressive frames. It refuses,
+  with the reason (`RuntimeError`), what it does not read:
+  - MKV and WebM, fragmented MP4, and other codecs ("'mp4v' (MPEG-4 Part
+    2)", "'hvc1' (H.265)");
+  - High 10 and 4:2:2 (profile_idc 110, 122, 244);
+  - interlaced or MBAFF pictures, FMO and data partitioning;
+  - a size or level the card does not take;
+  - a device with no H.264 decode queue.
+
+  Nothing falls back silently.
+- **The parts:**
+  - `grilly_video::mp4`: sample sizes, offsets and times from `stbl`,
+    with `avcC`'s parameter sets.
+  - `grilly_video::h264`: emulation prevention, exp-Golomb, SPS, PPS and
+    slice headers.
+  - The decoded picture buffer on the host: picture order count types
+    0, 1 and 2, gaps in frame_num, sliding-window and MMCO marking, and
+    bumping into display order.
+  - `gc_video.cpp`: the video session on the decode queue, a decode
+    submit per picture, then a copy of its visible planes on the compute
+    queue, chained by a timeline semaphore.
+  - The NV12 planes go through `g2-yuv420-to-rgb`, as above.
+- **Colour:** the stream's VUI (matrix and range), else BT.709 from 720
+  lines up and BT.601 below, limited range. `matrix=` and `full_range=`
+  override it.
+- **The DPB on AMD:** the RX 6750 XT (driver 2.0.353) keeps decode output
+  apart from the DPB (`DPB_AND_OUTPUT_DISTINCT`), so a picture is decoded
+  into an output image and reconstructed into its DPB slot. The DPB is one
+  image with a layer per slot. Its view covers every layer, with the slot
+  in `baseArrayLayer`: the driver decodes into layer 0 of a one-layer
+  view, whatever that view's base layer. One-layer views made the third
+  frame of every clip wrong.
+- **Tested** (`crates/grilly-video/tests/h264_order.rs`, `h264_decode.rs`,
+  `tests/python/test_video_decode.py`): clips made with ffmpeg's libx264.
+  - The coverage: Baseline/CAVLC, Main with B frames and cropping, High
+    with B-pyramid and 4 references, `cqm=jvt` scaling matrices, and
+    1080 lines with an IDR every 5 frames.
+  - Display order equals ffprobe's.
+  - Every luma and chroma sample equals ffmpeg's yuv420p output. The test
+    is exact equality: H.264 decoding is integer arithmetic.
+  - RGB is the exact BT.601/709 formula to the last bit (within 1 level
+    after rounding).
+  - Against OpenCV (swscale) the worst max is 3 levels. Its mean is about
+    1 level, because swscale's fixed-point conversion sits up to one level
+    below the formula; at luma 39, for instance, it gives 26 where the
+    formula gives 26.8.
+- **Measured** (RX 6750 XT, frames decoded and their planes copied out,
+  nothing to the host; the CPU share is one core's):
+
+  | clip | frames a second | CPU |
+  |---|---|---|
+  | 640x360 (Main) | 561 | 7% |
+  | 1280x720 (High) | 372 | 4% |
+  | 1920x1080 (High) | 273 | 1% |
+  | 1080x1920 (High) | 230 | 4% |
+  | 4096x1974 (High) | 91 | 1% |
+
+  Each picture is decoded and copied, and the host waits for it before
+  the next one. Keeping two or three in flight would raise these figures
+  and is not done yet.
 
 **Not here yet: the ops real video models need.** Real-ESRGAN, RIFE, and
 the like are made of `conv2d`, `pixel_shuffle`, `interpolate` and

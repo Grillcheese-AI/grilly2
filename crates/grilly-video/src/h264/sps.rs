@@ -170,14 +170,14 @@ fn scaling_list(b: &mut Bits, out: &mut [u8]) -> Result<bool> {
     // 7.3.2.1.1.1; returns useDefaultScalingMatrixFlag
     let (mut last, mut next) = (8i32, 8i32);
     let mut use_default = false;
-    for j in 0..out.len() {
+    for (j, o) in out.iter_mut().enumerate() {
         if next != 0 {
             let delta = b.se()?;
             next = (last + delta + 256).rem_euclid(256);
             use_default = j == 0 && next == 0;
         }
         let v = if next == 0 { last } else { next };
-        out[j] = v as u8;
+        *o = v as u8;
         last = v;
     }
     Ok(use_default)
@@ -221,10 +221,8 @@ fn vui(b: &mut Bits) -> Result<Vui> {
         present: true,
         ..Vui::default()
     };
-    if b.flag()? {
-        if b.u(8)? == 255 {
-            b.skip(32)?; // sar_width, sar_height
-        }
+    if b.flag()? && b.u(8)? == 255 {
+        b.skip(32)?; // aspect_ratio_idc is Extended_SAR: sar_width, sar_height
     }
     if b.flag()? {
         b.skip(1)?; // overscan_appropriate_flag

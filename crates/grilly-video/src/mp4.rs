@@ -347,7 +347,7 @@ fn samples(stbl: &[Boxed], shift: i64) -> Result<Vec<Sample>> {
             pts: dts[i] + cts[i] - shift,
             sync: sync
                 .as_ref()
-                .map_or(true, |s| s.binary_search(&(i as u32 + 1)).is_ok()),
+                .is_none_or(|s| s.binary_search(&(i as u32 + 1)).is_ok()),
         })
         .collect())
 }

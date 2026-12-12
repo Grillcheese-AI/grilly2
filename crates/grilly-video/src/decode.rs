@@ -38,9 +38,11 @@ pub struct Options {
     pub matrix: Option<Matrix>,
     /// None: the stream's VUI, else limited
     pub range: Option<Range>,
-    /// convert every n-th frame in display order (0 or 1: all); every
-    /// frame is decoded either way, as later ones refer to it
+    /// convert every n-th frame in display order (0 or 1: all), from
+    /// `first`; every frame is decoded either way, as later ones refer to it
     pub every: u32,
+    /// the first frame converted (display index, from 0)
+    pub first: u64,
 }
 
 fn gc_lists(l: &crate::h264::sps::ScalingLists) -> gc_h264_lists {
@@ -238,6 +240,7 @@ pub struct H264Decoder {
     matrix: Matrix,
     range: Range,
     every: u64,
+    first: u64,
     planes: HashMap<u64, (Tensor, Tensor)>,
     ready: VecDeque<u64>,
     next_sample: usize,
@@ -297,6 +300,7 @@ impl H264Decoder {
             matrix,
             range,
             every: u64::from(opts.every.max(1)),
+            first: opts.first,
             planes: HashMap::new(),
             ready: VecDeque::new(),
             next_sample: 0,
@@ -365,7 +369,7 @@ impl H264Decoder {
                 let (luma, chroma) = self.planes.remove(&id).expect("a decoded frame's planes");
                 let index = self.shown;
                 self.shown += 1;
-                if !index.is_multiple_of(self.every) {
+                if index < self.first || !(index - self.first).is_multiple_of(self.every) {
                     continue;
                 }
                 let seconds = self.track.seconds(&self.track.samples[id as usize]);
