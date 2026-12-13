@@ -146,3 +146,17 @@ integer, compute the table on the host and gather from it. CubbyLLM's
 repetition penalty does this: `penalty ** count` from a numpy-built table
 indexed by the count, rather than a device `pow`, because the argmax over
 128k logits can see an ulp.
+
+## Not a kernel: the video decode engine
+
+`grilly.video.decode(path, backend="vulkan")` decodes H.264 on the GPU's
+fixed-function video engine through Vulkan Video, not in a shader:
+- the decode queue (`VK_KHR_video_queue`, `video_decode_queue`,
+  `video_decode_h264`; family 4 on the RX 6750 XT) is opened beside the
+  compute queue when the driver offers it;
+- `crates/grilly-sys/shim/gc_video.cpp` holds the session;
+- the host parses the stream (`grilly_video::h264`).
+
+What reaches the kernels is the decoded picture's NV12 planes, copied
+into two grilly buffers on the compute queue, which `g2-yuv420-to-rgb`
+turns into RGB. See [video.md](video.md#decoding-on-the-card).

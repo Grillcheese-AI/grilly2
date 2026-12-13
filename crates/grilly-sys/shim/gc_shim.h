@@ -158,6 +158,115 @@ int32_t gc_image_to_buffer(gc_ctx* ctx, gc_img img, gc_buf dst, uint64_t dst_off
 int32_t gc_buffer_to_image(gc_ctx* ctx, gc_buf src, uint64_t src_offset, gc_img img,
                            uint64_t acquire_key, uint64_t release_key);
 int32_t gc_submit_stats_get(gc_ctx* ctx, gc_submit_stats* out);
+
+/* H.264 decoding on the device's video decode queue (Vulkan Video;
+ * shim/gc_video.cpp).
+ *
+ * The host parses the stream (parameter sets, slice headers, picture order,
+ * the decoded picture buffer); the card decodes each picture's slices into a
+ * DPB slot and copies its visible part out as NV12 planes, one buffer each.
+ * gc_vdec_decode waits for that copy, so the buffers can be read by the next
+ * batch. Refused while a batch is recording. */
+typedef uint64_t gc_vdec; /* 0 is never a valid handle */
+
+typedef struct gc_h264_lists {
+    uint16_t present;     /* bit i: list i transmitted (0-5 4x4, 6-11 8x8) */
+    uint16_t use_default; /* bit i: UseDefaultScalingMatrixFlag[i] */
+    uint8_t list4x4[6][16];
+    uint8_t list8x8[6][64];
+} gc_h264_lists;
+
+/* gc_h264_sps.flags */
+#define GC_SPS_CONSTRAINT_SHIFT 0 /* constraint_set0..5 in bits 0..5 */
+#define GC_SPS_DIRECT_8X8 (1u << 6)
+#define GC_SPS_FRAME_MBS_ONLY (1u << 8)
+#define GC_SPS_DELTA_POC_ZERO (1u << 9)
+#define GC_SPS_GAPS_ALLOWED (1u << 11)
+#define GC_SPS_TRANSFORM_BYPASS (1u << 12)
+#define GC_SPS_CROPPING (1u << 13)
+#define GC_SPS_SCALING (1u << 14)
+
+typedef struct gc_h264_sps {
+    uint32_t flags;
+    uint8_t id, profile_idc, level_idc, chroma_format_idc;
+    uint8_t bit_depth_luma_minus8, bit_depth_chroma_minus8, log2_max_frame_num_minus4, poc_type;
+    uint8_t log2_max_poc_lsb_minus4, poc_cycle_length, max_num_ref_frames, pad;
+    int32_t offset_for_non_ref_pic, offset_for_top_to_bottom_field;
+    uint32_t width_mbs_minus1, height_map_units_minus1;
+    uint32_t crop_left, crop_right, crop_top, crop_bottom;
+    const int32_t* offset_for_ref_frame; /* poc_cycle_length entries */
+    gc_h264_lists lists;
+} gc_h264_sps;
+
+/* gc_h264_pps.flags */
+#define GC_PPS_TRANSFORM_8X8 (1u << 0)
+#define GC_PPS_REDUNDANT_PIC_CNT (1u << 1)
+#define GC_PPS_CONSTRAINED_INTRA (1u << 2)
+#define GC_PPS_DEBLOCKING_CONTROL (1u << 3)
+#define GC_PPS_WEIGHTED_PRED (1u << 4)
+#define GC_PPS_BOTTOM_FIELD_POC (1u << 5)
+#define GC_PPS_CABAC (1u << 6)
+#define GC_PPS_SCALING (1u << 7)
+
+typedef struct gc_h264_pps {
+    uint32_t flags;
+    uint8_t id, sps_id, num_ref_idx_l0_default_active_minus1, num_ref_idx_l1_default_active_minus1;
+    uint8_t weighted_bipred_idc;
+    int8_t pic_init_qp_minus26, pic_init_qs_minus26, chroma_qp_index_offset, second_chroma_qp_index_offset;
+    uint8_t pad[3];
+    gc_h264_lists lists;
+} gc_h264_pps;
+
+/* A frame held for reference: its slot, FrameNum (LongTermFrameIdx when
+   long-term) and top/bottom order counts. */
+typedef struct gc_h264_ref {
+    int32_t slot;
+    uint32_t frame_num;
+    int32_t poc[2];
+    uint32_t long_term;
+} gc_h264_ref;
+
+/* gc_h264_picture.flags */
+#define GC_PIC_IDR (1u << 0)
+#define GC_PIC_REFERENCE (1u << 1)
+#define GC_PIC_INTRA (1u << 2)
+#define GC_PIC_LONG_TERM (1u << 3) /* marked long-term when decoded (IDR flag or MMCO 6) */
+
+typedef struct gc_h264_picture {
+    uint32_t flags;
+    uint8_t sps_id, pps_id;
+    uint16_t idr_pic_id;
+    uint32_t frame_num;
+    uint32_t long_term_idx; /* its LongTermFrameIdx, with GC_PIC_LONG_TERM */
+    int32_t poc[2];
+    int32_t slot; /* the DPB slot it is decoded into */
+    const uint8_t* bitstream; /* its slices, each behind a 00 00 01 start code */
+    uint64_t bitstream_bytes;
+    const uint32_t* slice_offsets;
+    uint32_t slice_count;
+    const gc_h264_ref* refs;
+    uint32_t ref_count;
+} gc_h264_picture;
+
+/* Whether this device decodes H.264 (a video decode queue for it). */
+int32_t gc_vdec_supported(gc_ctx* ctx, uint32_t* out);
+/* A decoder for one stream: `profile_idc` (66, 77 or 100), its level_idc,
+   its coded size and `slots` DPB slots. Refused, with the reason, when the
+   card cannot take the stream (size, level, slots, format). */
+int32_t gc_vdec_create(gc_ctx* ctx, uint32_t profile_idc, uint32_t level_idc, uint32_t coded_width,
+                       uint32_t coded_height, uint32_t slots, gc_vdec* out);
+/* Replace the decoder's parameter sets (all of them, each time). */
+int32_t gc_vdec_params(gc_ctx* ctx, gc_vdec dec, const gc_h264_sps* sps, uint32_t sps_count,
+                       const gc_h264_pps* pps, uint32_t pps_count);
+/* Decode one picture, then copy its visible rectangle (x, y, w, h: even)
+   out as NV12: the luma plane (w * h bytes) into `luma` at `luma_offset`,
+   the chroma plane (w * h / 2 bytes, U and V interleaved) into `chroma` at
+   `chroma_offset`. Rows are tight. */
+int32_t gc_vdec_decode(gc_ctx* ctx, gc_vdec dec, const gc_h264_picture* pic, gc_buf luma,
+                       uint64_t luma_offset, gc_buf chroma, uint64_t chroma_offset, uint32_t x,
+                       uint32_t y, uint32_t w, uint32_t h);
+int32_t gc_vdec_release(gc_ctx* ctx, gc_vdec dec);
+
 /* Start persistent_peak again from what is alive now, to measure one phase. */
 int32_t gc_persistent_peak_reset(gc_ctx* ctx);
 

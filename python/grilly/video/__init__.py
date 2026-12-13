@@ -41,7 +41,7 @@ __all__ = [
     "yuv420_to_rgb", "nv12_to_rgb", "p010_to_rgb",
     "rgb_to_yuv420", "rgb_to_nv12", "rgb_to_p010",
     "bgra_to_rgb", "rgb_to_bgra",
-    "FrameRing", "decode", "encode",
+    "FrameRing", "HardwareDecoder", "decode", "encode",
     "motion", "interpolate", "FrameGenerator", "generate", "rife",
 ]
 
@@ -211,13 +211,83 @@ def _av():
     return av
 
 
-def decode(path, *, matrix: str | None = None, full_range: bool = False, stream: int = 0):
+class HardwareDecoder:
+    """An H.264 MP4 file decoded by the GPU's video decode engine.
+
+    Opening refuses, with the reason (``RuntimeError``), what this path does
+    not read: another container or codec (MKV, WebM, MPEG-4 Part 2, H.265),
+    a profile other than Baseline, Main or High, 4:2:2 or 10-bit, interlaced
+    pictures, a size the card cannot take, or a device with no H.264 decode
+    queue. The caller decides what to fall back to.
+
+    ``matrix=None`` and ``full_range=None`` take the stream's own colour
+    description (its VUI), else BT.709 from 720 lines up, BT.601 below, and
+    limited range. ``every=n`` converts every n-th frame in display order
+    from frame ``first`` (each one is still decoded: later frames refer to
+    it); the indices given are display indices from 0.
+    """
+
+    def __init__(self, path, *, matrix: str | None = None, full_range: bool | None = None,
+                 every: int = 1, first: int = 0):
+        self._d = _C.VideoDecoder(str(path), matrix, full_range, int(every), int(first))
+
+    @property
+    def size(self) -> tuple[int, int]:
+        """(width, height) of the frames shown."""
+        return self._d.size
+
+    @property
+    def frames(self) -> int:
+        return self._d.frames
+
+    @property
+    def fps(self) -> float:
+        return self._d.fps
+
+    @property
+    def colour(self) -> tuple[str, bool]:
+        """(matrix, full_range) the frames are converted with."""
+        return self._d.colour
+
+    def __iter__(self):
+        """(rgb, seconds, index) for each frame converted, in display order."""
+        while (f := self._d.next_frame()) is not None:
+            rgb, seconds, index = f
+            yield Tensor._wrap(rgb), seconds, index
+
+    def planes(self):
+        """(luma, chroma, seconds, index) as decoded: numpy NV12 planes
+        (H, W) and (H/2, W) uint8, before any conversion."""
+        w, h = self.size
+        while (p := self._d.next_planes()) is not None:
+            y, uv, seconds, index = p
+            yield (_plane(Tensor._wrap(y), (h, w), "nv12"), _plane(Tensor._wrap(uv), (h // 2, w), "nv12"),
+                   seconds, index)
+
+
+def decode(path, *, matrix: str | None = None, full_range: bool | None = None, stream: int = 0,
+           backend: str = "pyav"):
     """Yield the frames of a video file as (3, H, W) RGB tensors.
 
-    The decoder's output is converted to NV12 on the host by PyAV, then
-    to RGB on the GPU. ``matrix=None`` picks BT.709 for frames 720 lines or
-    taller and BT.601 below, which is what most files without a tag mean.
+    ``backend="pyav"``: PyAV decodes on the host and converts to NV12 there,
+    then the GPU converts to RGB. ``matrix=None`` picks BT.709 for frames
+    720 lines or taller and BT.601 below, which is what most files without
+    a tag mean; ``full_range=None`` means limited.
+
+    ``backend="vulkan"``: the GPU's video decode engine decodes H.264 MP4
+    files, and the frames never visit the host (``HardwareDecoder``, which
+    also gives presentation times). A file it does not read raises
+    ``RuntimeError`` with the reason; nothing falls back silently.
     """
+    if backend == "vulkan":
+        if stream != 0:
+            raise ValueError("backend='vulkan' reads the first video track only")
+        for rgb, _, _ in HardwareDecoder(path, matrix=matrix, full_range=full_range):
+            yield rgb
+        return
+    if backend != "pyav":
+        raise ValueError(f"backend must be 'pyav' or 'vulkan', got {backend!r}")
+    full_range = bool(full_range)
     av = _av()
     with av.open(str(path)) as container:
         for frame in container.decode(video=stream):

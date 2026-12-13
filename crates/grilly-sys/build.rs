@@ -55,6 +55,7 @@ fn main() {
         .cpp(true)
         .std("c++17")
         .file(manifest.join("shim/gc_shim.cpp"))
+        .file(manifest.join("shim/gc_video.cpp"))
         .file(vulkan.join("device.cpp"))
         .file(vulkan.join("buffer_pool.cpp"))
         .file(vulkan.join("pipeline_cache.cpp"))

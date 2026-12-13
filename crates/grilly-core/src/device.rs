@@ -96,7 +96,7 @@ impl Drop for Inner {
     }
 }
 
-fn check(rc: i32) -> Result<()> {
+pub(crate) fn check(rc: i32) -> Result<()> {
     if rc == sys::GC_OK {
         Ok(())
     } else {
@@ -325,6 +325,10 @@ impl Device {
         // Everything issued has run, so an index fault recorded on the
         // device is visible now (crate::fault).
         crate::fault::take(self)
+    }
+
+    pub(crate) fn ctx(&self) -> *mut sys::gc_ctx {
+        self.inner.ctx
     }
 
     pub(crate) fn same(&self, other: &Device) -> bool {
