@@ -1,6 +1,6 @@
 """GIFNode: the kernel, the composed path and torch give the same float32 bits.
 
-Tolerance: **`==`** everywhere (case (a) of docs/testing.md for kernel against
+Tolerance: **`==`** everywhere (case (a) of CLAUDE.md §9 for kernel against
 composed; and torch runs the same composed code, whose every op is correctly
 rounded on both sides). The numpy loop is the reference neuron as CubbyLLM
 runs it (``cubbyllm/selfimprove/gif.py``)."""
