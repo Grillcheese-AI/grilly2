@@ -224,7 +224,8 @@ float g2_unary(uint op, float v, float a, float b) {
 // Binary op codes; keep in sync with grilly_core::generic::Binary.
 // Comparisons give 1.0 / 0.0.
 const uint BIN_ADD = 0, BIN_SUB = 1, BIN_MUL = 2, BIN_DIV = 3, BIN_POW = 4, BIN_MAXIMUM = 5, BIN_MINIMUM = 6,
-           BIN_EQ = 7, BIN_NE = 8, BIN_GT = 9, BIN_GE = 10, BIN_LT = 11, BIN_LE = 12;
+           BIN_EQ = 7, BIN_NE = 8, BIN_GT = 9, BIN_GE = 10, BIN_LT = 11, BIN_LE = 12,
+           BIN_MASK = 13;
 
 // op(x, y)
 float g2_binary(uint op, float x, float y) {
@@ -243,6 +244,12 @@ float g2_binary(uint op, float x, float y) {
         case BIN_GE: r = x >= y ? 1.0 : 0.0; break;
         case BIN_LT: r = x < y ? 1.0 : 0.0; break;
         case BIN_LE: r = x <= y ? 1.0 : 0.0; break;
+        // torch.where(y != 0, x, 0): a select, never x * y, so a masked-out
+        // element is +0.0 on every driver. x * 0.0 is -0.0 for negative x,
+        // and a driver may fold x * (c ? 1.0 : 0.0) into c ? x : 0.0
+        // (Vulkan does not promise signed zeros), so the product's sign
+        // depended on whether the mask was in the same kernel.
+        case BIN_MASK: r = y != 0.0 ? x : 0.0; break;
         default: r = NAN;
     }
     return r;
