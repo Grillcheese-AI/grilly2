@@ -78,6 +78,14 @@ class LoRALinear(nn.Module):
         """``[A, B]`` — the tensors an optimizer moves."""
         return [self.lora_A.weight, self.lora_B.weight]
 
+    @property
+    def holds_rows(self) -> bool:
+        """Whether this layer holds data of its own per batch row now: a
+        population's noise, which makes every row a different model.
+        ``generate`` runs a prompt every row shares once only when no
+        layer does."""
+        return self._population is not None
+
     def select_rows(self, index):
         """Keep the population noise of batch rows ``index`` (an int64
         tensor) only, for a batch that has dropped rows — ``generate`` drops
