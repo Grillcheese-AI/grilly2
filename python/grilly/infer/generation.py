@@ -47,6 +47,16 @@ before, and so does ``use_shortlist=False``. Rebuild the shortlist after
 changing the head's weight: it keeps the rows' sign bits from when it was
 built.
 
+**One prompt, many samples** (grilly's own): a batch whose rows are all
+the same prompt - the batch transformers' ``num_return_sequences`` builds -
+runs the prompt once, on one row, and copies its state to every row, when
+the model's cache has ``select_rows`` and no submodule holds data of its
+own per row (a LoRA population's noise makes every row a different model).
+Every row then starts from the one-row prompt's logits, which differ from
+the batch's by float32's rounding only, and the prompt costs one row's
+time instead of the batch's. ``share_prefill=False`` runs every row's
+prompt.
+
 The prompt runs once, then one token per step against a GPU KV cache.
 Sampling happens on the device (``grilly.infer.sampling``). Each step reads
 back only the sampled token ids, for stopping at EOS and for the streamer.
@@ -100,6 +110,9 @@ class GenerationConfig:
     #: (see the module docstring); False runs the full head. Not a
     #: transformers field.
     use_shortlist: bool = True
+    #: grilly's own: a batch of one prompt runs it once (see the module
+    #: docstring); False runs every row's. Not a transformers field.
+    share_prefill: bool = True
 
 
 _FIELDS = {f.name for f in fields(GenerationConfig)}
@@ -176,16 +189,25 @@ class GenerationMixin:
             return tensor(rows)
 
         with no_grad():
+            share = not padded and self._shares_prompt(config, rows)
             if padded:
                 cache = self.make_cache(batch, total, keep=keep if keep is not None else [[1] * prompt] * batch)
             else:
-                cache = self.make_cache(batch, total)
+                cache = self.make_cache(1 if share else batch, total)
+                if share and not callable(getattr(cache, "select_rows", None)):
+                    share, cache = False, self.make_cache(batch, total)
             history = ids if config.repetition_penalty not in (None, 1.0) or processors else None
             unfinished = [True] * batch
             active = list(range(batch))  # the batch row each running row is
             undo: list = []
             try:
-                out = self(ids, past_key_values=cache, logits_to_keep=1)
+                if share:  # the prompt on one row, its state and logits copied to every row
+                    out = self(tensor(rows[:1]), past_key_values=cache, logits_to_keep=1)
+                    every = tensor([0] * batch)
+                    cache.select_rows(every)
+                    out = CausalLMOutput(out.logits.index_select(0, every), cache)
+                else:
+                    out = self(ids, past_key_values=cache, logits_to_keep=1)
                 for step in range(steps):
                     n = len(active)
                     logits = out.logits.reshape(n, -1)
@@ -235,6 +257,17 @@ class GenerationMixin:
         if streamer is not None:
             streamer.end()
         return tensor(rows)
+
+    def _shares_prompt(self, config: GenerationConfig, rows: list) -> bool:
+        """Whether this batch may run its prompt once: ``share_prefill``,
+        two rows or more, every row the same prompt, and no submodule
+        holding data of its own per row (``holds_rows``; a module with
+        ``select_rows`` that does not say is taken to hold some). The
+        cache's ``select_rows`` is checked once it exists."""
+        if not config.share_prefill or len(rows) < 2 or any(r != rows[0] for r in rows[1:]):
+            return False
+        return not any(getattr(m, "holds_rows", True) for m in self.modules()
+                       if m is not self and callable(getattr(m, "select_rows", None)))
 
     def _shortlist_for(self, config: GenerationConfig, batch: int, padded: bool, processors):
         """``self.shortlist`` when this decode may use it: greedy, one row,
