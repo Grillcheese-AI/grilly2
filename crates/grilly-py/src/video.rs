@@ -306,7 +306,88 @@ fn video_rife_blend(
         .map_err(err)
 }
 
+/// An H.264 MP4 file decoded on the card's video decode queue
+/// (grilly_video::decode). Refused, with the reason, when the file, the
+/// stream or the card cannot be read this way.
+#[pyclass(name = "VideoDecoder", module = "grilly._C")]
+struct PyVideoDecoder {
+    inner: grilly_video::decode::H264Decoder,
+}
+
+#[pymethods]
+impl PyVideoDecoder {
+    #[new]
+    #[pyo3(signature = (path, matrix=None, full_range=None, every=1, first=0))]
+    fn new(
+        py: Python<'_>,
+        path: std::path::PathBuf,
+        matrix: Option<&str>,
+        full_range: Option<bool>,
+        every: u32,
+        first: u64,
+    ) -> PyResult<Self> {
+        let matrix = match matrix {
+            None => None,
+            Some(m) => Some(parse("nv12", m, false)?.1),
+        };
+        let range = full_range.map(|f| if f { Range::Full } else { Range::Limited });
+        let opts = grilly_video::decode::Options {
+            matrix,
+            range,
+            every,
+            first,
+        };
+        let dev = crate::device()?;
+        py.detach(|| grilly_video::decode::H264Decoder::open(&dev, &path, opts))
+            .map(|inner| PyVideoDecoder { inner })
+            .map_err(err)
+    }
+
+    /// (width, height) of the frames shown.
+    #[getter]
+    fn size(&self) -> (u32, u32) {
+        self.inner.size()
+    }
+
+    /// Frames (samples) in the file.
+    #[getter]
+    fn frames(&self) -> usize {
+        self.inner.frames()
+    }
+
+    #[getter]
+    fn fps(&self) -> f64 {
+        self.inner.fps()
+    }
+
+    /// The matrix and range the frames are converted with.
+    #[getter]
+    fn colour(&self) -> (String, bool) {
+        let m = match self.inner.matrix() {
+            Matrix::Bt601 => "bt601",
+            Matrix::Bt709 => "bt709",
+            Matrix::Bt2020 => "bt2020",
+        };
+        (m.into(), self.inner.range() == Range::Full)
+    }
+
+    /// The next (rgb, seconds, index), or None at the end.
+    fn next_frame(&mut self, py: Python<'_>) -> PyResult<Option<(PyTensor, f64, u64)>> {
+        let inner = &mut self.inner;
+        let f = py.detach(|| inner.next_frame()).map_err(err)?;
+        Ok(f.map(|f| (wrap(f.rgb), f.seconds, f.index)))
+    }
+
+    /// The next (luma words, chroma words, seconds, index) as decoded, or None.
+    fn next_planes(&mut self, py: Python<'_>) -> PyResult<Option<(PyTensor, PyTensor, f64, u64)>> {
+        let inner = &mut self.inner;
+        let p = py.detach(|| inner.next_planes()).map_err(err)?;
+        Ok(p.map(|p| (wrap(p.luma), wrap(p.chroma), p.seconds, p.index)))
+    }
+}
+
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_class::<PyVideoDecoder>()?;
     m.add_class::<PyRifeSources>()?;
     m.add_class::<PyRifeModel>()?;
     m.add_function(wrap_pyfunction!(video_bgra_to_rgb, m)?)?;

@@ -27,11 +27,12 @@ import grilly as _g
 from .. import Tensor, _require_tensor
 from ..nn import Module
 from .gated import GatedLIFCell
+from .gif import GIFNode
 from .neuron import BaseNode
 
 #: everything with a membrane: what reset_net clears, set_step_mode switches,
 #: and seq_to_ann_forward refuses.
-_STATEFUL = (BaseNode, GatedLIFCell)
+_STATEFUL = (BaseNode, GatedLIFCell, GIFNode)
 
 __all__ = ["multi_step_forward", "reset_net", "seq_to_ann_forward", "set_step_mode"]
 

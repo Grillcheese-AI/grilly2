@@ -19,6 +19,7 @@ mod kernel;
 pub mod ops;
 pub mod rng;
 mod tensor;
+pub mod vdec;
 
 pub use device::{Buffer, Caps, Device, MemClass, SharedTexture, SubmitStats};
 pub use dtype::{require_float, DType};
@@ -26,3 +27,4 @@ pub use error::{Error, Result};
 pub use kernel::{Arg, Kernel};
 pub use ops::add;
 pub use tensor::Tensor;
+pub use vdec::VideoDecoder;
