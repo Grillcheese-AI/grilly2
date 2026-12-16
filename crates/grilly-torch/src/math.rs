@@ -188,6 +188,19 @@ pub fn binary(a: &Tensor, b: &Tensor, op: Binary) -> Result<Tensor> {
                 ])
             })?
         }
+        Binary::Mask => record(
+            "WhereBackward0",
+            &[a, b],
+            &mut out,
+            &[b],
+            false,
+            move |g, s, n| {
+                Ok(vec![
+                    need(n, 0, || down(k::binary(g, &s[0], Binary::Mask)?, &sa))?,
+                    None,
+                ])
+            },
+        )?,
         Binary::Eq | Binary::Ne | Binary::Gt | Binary::Ge | Binary::Lt | Binary::Le => {}
     }
     Ok(out)
@@ -257,10 +270,13 @@ pub fn unary(x: &Tensor, op: Unary, a: f32, b: f32) -> Result<Tensor> {
             let lower = k::unary(&s[0], Unary::PowScalar, a - 1.0, 0.0)?;
             Ok(vec![Some(scale(&mul(g, &lower)?, a)?)])
         })?,
+        // torch: where(min <= x <= max, grad, 0). A select rather than
+        // grad * mask, so the fused rule gives the same +0.0 (Binary::Mask).
         Unary::Clamp => record("ClampBackward1", &[x], o, &[x], false, move |g, s, _| {
-            Ok(vec![Some(mul(
+            Ok(vec![Some(k::binary(
                 g,
                 &k::unary(&s[0], Unary::ClampMask, a, b)?,
+                Binary::Mask,
             )?)])
         })?,
         Unary::Sin => record("SinBackward0", &[x], o, &[x], false, |g, s, _| {
@@ -568,7 +584,7 @@ fn int_op(op: Binary) -> Result<IntBinary> {
         Binary::Ge => IntBinary::Ge,
         Binary::Lt => IntBinary::Lt,
         Binary::Le => IntBinary::Le,
-        Binary::Div | Binary::Pow => {
+        Binary::Div | Binary::Pow | Binary::Mask => {
             return Err(Error::NotImplemented(format!("{op:?} on integer tensors")))
         }
     })

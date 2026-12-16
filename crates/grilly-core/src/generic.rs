@@ -331,6 +331,11 @@ pub enum Binary {
     Ge,
     Lt,
     Le,
+    /// `x` where `y != 0`, else `+0.0`: torch's `where(mask, grad, 0)`, the
+    /// form torch's own backward rules (clamp's) use. A select, not a
+    /// product, so a masked-out element is `+0.0` whatever the driver does.
+    /// Differentiable in `x` only.
+    Mask,
 }
 
 /// Reductions along one axis. Codes match g2-reduce.glsl.

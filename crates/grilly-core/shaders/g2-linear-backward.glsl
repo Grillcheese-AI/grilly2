@@ -40,6 +40,11 @@ layout(push_constant) uniform PushConsts {
     uint pass_type;      // 0 = grad_input, 1 = grad_weights, 2 = grad_bias
 };
 
+// The products accumulate with fma, in k order, exactly as g2-linear and
+// g2-bmm do. Written as `sum += a * b` they relied on the driver contracting
+// that into the same fma: Mesa 26.2 (LLVM 22) stopped doing so on lavapipe,
+// and dx through linear stopped matching dx through bmm by a few ulp
+// (test_transposed_matmul's "dx must not depend on the representation").
 void main() {
     uint row = gl_GlobalInvocationID.y;
     uint col = gl_GlobalInvocationID.x;
@@ -52,7 +57,7 @@ void main() {
         for (uint k = 0; k < output_dim; k++) {
             uint grad_out_idx = row * output_dim + k;
             uint w_idx = k * input_dim + col;
-            sum += grad_output[grad_out_idx] * W[w_idx];
+            sum = fma(grad_output[grad_out_idx], W[w_idx], sum);
         }
 
         uint grad_in_idx = row * input_dim + col;
@@ -67,7 +72,7 @@ void main() {
         for (uint b = 0; b < batch_seq; b++) {
             uint grad_out_idx = b * output_dim + row;
             uint input_idx = b * input_dim + col;
-            sum += grad_output[grad_out_idx] * input_data[input_idx];
+            sum = fma(grad_output[grad_out_idx], input_data[input_idx], sum);
         }
 
         uint grad_w_idx = row * input_dim + col;
