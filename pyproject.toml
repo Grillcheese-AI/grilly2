@@ -14,7 +14,7 @@ build-backend = "maturin"
 # it only when the import has already failed — so a working install pays
 # nothing — and `python -m grilly.doctor` reports it either way.
 name = "grilly2"
-version = "0.1.0"
+version = "0.2.0"
 description = "The torch API on Vulkan, for the GPUs torch will not train on"
 readme = "README.md"
 requires-python = ">=3.10"

@@ -77,8 +77,13 @@ def pair(request):
     numpy arrays for the reference. Every parameter is non-trivial: the
     adapter's B bases start at zero in CubbyLLM, which would hide it, and
     so does the memory's exit ``o`` at growth."""
-    rng = np.random.default_rng(7)
     model = CubbyForCausalLM(config(memory=request.param == "memory"))
+    return model, randomised(model, seed=7)
+
+
+def randomised(model, seed):
+    """Random non-trivial weights into ``model``; returns them as float64."""
+    rng = np.random.default_rng(seed)
     weights = {}
     with grilly.no_grad():
         for name, param in model.named_parameters():
@@ -94,7 +99,7 @@ def pair(request):
                 w = w + 1.0                               # CubbyLLM's init: ~0.73 retention
             weights[name] = w.astype(np.float32).astype(np.float64)
             param.copy_(grilly.from_numpy(weights[name].astype(np.float32)))
-    return model, weights
+    return weights
 
 
 # ── the reference ─────────────────────────────────────────────────────────
@@ -383,3 +388,97 @@ def test_chunked_prefill_and_padding_say_not_yet(pair):
     with pytest.raises(NotImplementedError):
         model.generate(grilly.tensor([[0, 5], [6, 7]]), attention_mask=grilly.tensor([[0, 1], [1, 1]]),
                        max_new_tokens=2)
+
+
+# ── one prompt for every row (generate's shared prefill) ───────────────────
+
+def first_calls(monkeypatch, model):
+    """The batch size of every forward ``generate`` makes, in order."""
+    sizes, forward = [], model.forward
+
+    def spy(input_ids, *args, **kwargs):
+        sizes.append(input_ids.shape[0])
+        return forward(input_ids, *args, **kwargs)
+
+    monkeypatch.setattr(model, "forward", spy)
+    return sizes
+
+
+def test_one_prompt_for_every_row_runs_once(pair, monkeypatch):
+    """Five rows of one 20-token prompt (past the window): with
+    ``share_prefill`` the prompt runs on one row and every row starts from
+    its logits; without, on five. The two differ by float32's rounding
+    only, so each is held to the prompt's bound against the float64
+    reference (``test_a_prompt_matches_cubbyllm``'s: at most twice torch
+    float32's error), not to each other at case (a)'s 1e-7 - a batch of
+    one and a batch of five round differently, as
+    ``test_selected_rows_continue_as_they_would_have`` measured."""
+    model, weights = pair
+    prompt = np.random.default_rng(20).integers(0, VOCAB, size=20).tolist()
+    k = 5
+    exact = reference(weights, [prompt], torch.float64, "scan")[:, -1]
+    theirs = reference(weights, [prompt], torch.float32, "scan")[:, -1]
+    floor = max(max_err(theirs, exact), EPS32 * np.abs(exact).max())
+    firsts = {}
+    for share in (True, False):
+        seen = []
+
+        def record(input_ids, scores):
+            if not seen:
+                seen.append(scores.numpy().astype(np.float64))
+            return scores
+
+        sizes = first_calls(monkeypatch, model)
+        model.generate(grilly.tensor([prompt] * k), max_new_tokens=2, logits_processor=record,
+                       share_prefill=share)
+        assert sizes == ([1, k] if share else [k, k])
+        firsts[share] = seen[0]
+        ratio = max_err(seen[0], np.repeat(exact, k, 0)) / floor
+        print(f"share_prefill={share}: {ratio:.2f} of torch float32's error")
+        assert ratio <= 2.0
+    assert (firsts[True] == firsts[True][0]).all(), "the shared rows are copies of one row"
+    print(f"shared against five prompts: {max_err(firsts[True], firsts[False]):.2e}")
+
+
+def test_seeded_samples_are_the_same_with_one_prefill_or_five(pair):
+    """What a caller sees: the same seed draws the same tokens whether the
+    prompt ran once or five times. The rows must differ from one another,
+    or the test compared one sample five times."""
+    model, _ = pair
+    prompt = np.random.default_rng(21).integers(0, VOCAB, size=20).tolist()
+    got = {}
+    for share in (True, False):
+        grilly.manual_seed(3)
+        got[share] = model.generate(grilly.tensor([prompt] * 5), max_new_tokens=12, do_sample=True,
+                                    temperature=0.7, top_k=40, share_prefill=share).tolist()
+    assert got[True] == got[False]
+    assert len({tuple(r) for r in got[True]}) > 1
+
+
+def test_a_population_runs_every_rows_prompt(monkeypatch):
+    """A LoRA population makes every row a different model, so a batch of
+    one prompt still runs it on every row, and each row continues as its
+    member does alone."""
+    from grilly.infer.lora import apply_lora_, lora_parameters, population
+    from grilly.learning import EvolutionStrategy
+
+    model = CubbyForCausalLM(config())
+    randomised(model, seed=8)
+    apply_lora_(model, rank=2, alpha=4.0,
+                targets=[f"model.layers.{i}.ffn.{m}" for i in range(LAYERS) for m in ("up_proj", "down_proj")])
+    rng = np.random.default_rng(9)
+    with grilly.no_grad():
+        for f in lora_parameters(model):
+            f.copy_(grilly.from_numpy((0.3 * rng.standard_normal(tuple(f.shape))).astype(np.float32)))
+    es = EvolutionStrategy(lora_parameters(model), sigma=0.5, lr=0.0, population=4, seed=4)
+    prompt = np.random.default_rng(22).integers(0, VOCAB, size=12).tolist()
+    sizes = first_calls(monkeypatch, model)
+    with population(model, es, repeat=1):
+        got = model.generate(grilly.tensor([prompt] * 4), max_new_tokens=6).tolist()
+    assert sizes[0] == 4
+    for m in range(4):
+        with es.member(m):
+            alone = model.generate(grilly.tensor([prompt]), max_new_tokens=6).tolist()[0]
+        assert got[m] == alone, f"member {m}"
+    assert len({tuple(r) for r in got}) > 1, "the members agree, so this compared nothing"
+

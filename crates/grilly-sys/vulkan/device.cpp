@@ -32,6 +32,15 @@ static const char* kDesiredExtensions[] = {
     "VK_EXT_memory_priority",
     "VK_EXT_pageable_device_local_memory",
     "VK_EXT_memory_budget",
+    // Windows: import a Direct3D 11 texture as an image, and hold its keyed
+    // mutex while a batch runs (gc_image_import_d3d11). Absent elsewhere.
+    "VK_KHR_external_memory_win32",
+    "VK_KHR_win32_keyed_mutex",
+    // Vulkan Video: H.264 decoding on the video decode queue
+    // (gc_vdec_*, shim/gc_video.cpp). Absent where the driver has none.
+    "VK_KHR_video_queue",
+    "VK_KHR_video_decode_queue",
+    "VK_KHR_video_decode_h264",
 };
 static constexpr size_t kNumDesiredExtensions =
     sizeof(kDesiredExtensions) / sizeof(kDesiredExtensions[0]);
@@ -66,6 +75,9 @@ GrillyDevice::GrillyDevice(GrillyDevice&& other) noexcept
       computeQueueFamily_(other.computeQueueFamily_),
       transferQueue_(other.transferQueue_),
       transferQueueFamily_(other.transferQueueFamily_),
+      decodeQueue_(other.decodeQueue_),
+      decodeQueueFamily_(other.decodeQueueFamily_),
+      hasSync2_(other.hasSync2_),
       enabledExtensions_(std::move(other.enabledExtensions_)),
       deviceName_(std::move(other.deviceName_)) {
     other.instance_ = VK_NULL_HANDLE;
@@ -75,6 +87,8 @@ GrillyDevice::GrillyDevice(GrillyDevice&& other) noexcept
     other.computeQueueFamily_ = 0;
     other.transferQueue_ = VK_NULL_HANDLE;
     other.transferQueueFamily_ = UINT32_MAX;
+    other.decodeQueue_ = VK_NULL_HANDLE;
+    other.decodeQueueFamily_ = UINT32_MAX;
 }
 
 GrillyDevice& GrillyDevice::operator=(GrillyDevice&& other) noexcept {
@@ -94,6 +108,9 @@ GrillyDevice& GrillyDevice::operator=(GrillyDevice&& other) noexcept {
         computeQueueFamily_ = other.computeQueueFamily_;
         transferQueue_ = other.transferQueue_;
         transferQueueFamily_ = other.transferQueueFamily_;
+        decodeQueue_ = other.decodeQueue_;
+        decodeQueueFamily_ = other.decodeQueueFamily_;
+        hasSync2_ = other.hasSync2_;
         enabledExtensions_ = std::move(other.enabledExtensions_);
         deviceName_ = std::move(other.deviceName_);
 
@@ -104,6 +121,8 @@ GrillyDevice& GrillyDevice::operator=(GrillyDevice&& other) noexcept {
         other.computeQueueFamily_ = 0;
         other.transferQueue_ = VK_NULL_HANDLE;
         other.transferQueueFamily_ = UINT32_MAX;
+        other.decodeQueue_ = VK_NULL_HANDLE;
+        other.decodeQueueFamily_ = UINT32_MAX;
     }
     return *this;
 }
@@ -215,9 +234,34 @@ void GrillyDevice::initVulkan() {
         }
     }
 
+    // Video decode queue: a family that decodes H.264, when the three video
+    // extensions are enabled.
+    decodeQueueFamily_ = UINT32_MAX;
+    if (enabledExtensions_.count("VK_KHR_video_queue") &&
+        enabledExtensions_.count("VK_KHR_video_decode_queue") &&
+        enabledExtensions_.count("VK_KHR_video_decode_h264")) {
+        std::vector<VkQueueFamilyProperties2> props2(queueFamilyCount);
+        std::vector<VkQueueFamilyVideoPropertiesKHR> video(queueFamilyCount);
+        for (uint32_t i = 0; i < queueFamilyCount; ++i) {
+            video[i] = {};
+            video[i].sType = VK_STRUCTURE_TYPE_QUEUE_FAMILY_VIDEO_PROPERTIES_KHR;
+            props2[i] = {};
+            props2[i].sType = VK_STRUCTURE_TYPE_QUEUE_FAMILY_PROPERTIES_2;
+            props2[i].pNext = &video[i];
+        }
+        vkGetPhysicalDeviceQueueFamilyProperties2(physicalDevice_, &queueFamilyCount, props2.data());
+        for (uint32_t i = 0; i < queueFamilyCount; ++i) {
+            if ((props2[i].queueFamilyProperties.queueFlags & VK_QUEUE_VIDEO_DECODE_BIT_KHR) &&
+                (video[i].videoCodecOperations & VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR)) {
+                decodeQueueFamily_ = i;
+                break;
+            }
+        }
+    }
+
     // ── Create logical device with compute + transfer queues ──
     std::vector<VkDeviceQueueCreateInfo> queueCreateInfos;
-    float queuePriorities[2] = {1.0f, 1.0f}; 
+    float queuePriorities[3] = {1.0f, 1.0f, 1.0f};
     
     // Compute queue
     // queuePriorities.push_back(1.0f);
@@ -238,6 +282,16 @@ void GrillyDevice::initVulkan() {
         transferQueueInfo.queueCount = 1;
         transferQueueInfo.pQueuePriorities = &queuePriorities[1];
         queueCreateInfos.push_back(transferQueueInfo);
+    }
+
+    // Video decode queue (if a family decodes H.264)
+    if (decodeQueueFamily_ != UINT32_MAX) {
+        VkDeviceQueueCreateInfo decodeQueueInfo{};
+        decodeQueueInfo.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+        decodeQueueInfo.queueFamilyIndex = decodeQueueFamily_;
+        decodeQueueInfo.queueCount = 1;
+        decodeQueueInfo.pQueuePriorities = &queuePriorities[2];
+        queueCreateInfos.push_back(decodeQueueInfo);
     }
 
     // ── Build pNext feature chain (mirrors core.py:240-326) ──
@@ -383,6 +437,23 @@ void GrillyDevice::initVulkan() {
                       << std::endl;
     }
 
+    // Synchronization2 (core in 1.3): video decode's stages and accesses
+    // exist only as its 64-bit flags.
+    VkPhysicalDeviceSynchronization2Features sync2Features{};
+    sync2Features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES;
+    {
+        VkPhysicalDeviceSynchronization2Features query{};
+        query.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES;
+        VkPhysicalDeviceFeatures2 features2Query{};
+        features2Query.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        features2Query.pNext = &query;
+        vkGetPhysicalDeviceFeatures2(physicalDevice_, &features2Query);
+        sync2Features.synchronization2 = query.synchronization2;
+        hasSync2_ = query.synchronization2 == VK_TRUE;
+        sync2Features.pNext = pNextChain;
+        pNextChain = &sync2Features;
+    }
+
     // Wrap features in VkPhysicalDeviceFeatures2
     VkPhysicalDeviceFeatures2 features2{};
     features2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
@@ -417,6 +488,11 @@ void GrillyDevice::initVulkan() {
         transferQueue_ = computeQueue_;  // Use compute queue for transfers
         std::cout << "[INFO] No separate transfer queue - using compute queue" 
                   << std::endl;
+    }
+
+    if (decodeQueueFamily_ != UINT32_MAX) {
+        vkGetDeviceQueue(device_, decodeQueueFamily_, 0, &decodeQueue_);
+        std::cout << "[OK] Video decode queue on family " << decodeQueueFamily_ << " (H.264)" << std::endl;
     }
 
     std::cout << "[OK] Vulkan device initialized (C++ backend)" << std::endl;

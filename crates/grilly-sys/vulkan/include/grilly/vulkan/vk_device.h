@@ -40,6 +40,11 @@ public:
     bool hasCooperativeMatrix() const;
     bool hasFloat16() const;
     bool hasSeparateTransferQueue() const { return transferQueue_ != VK_NULL_HANDLE; }
+    /// The video decode queue (H.264), or VK_NULL_HANDLE when the driver
+    /// has none; its family is UINT32_MAX then.
+    VkQueue decodeQueue() const { return decodeQueue_; }
+    uint32_t decodeQueueFamily() const { return decodeQueueFamily_; }
+    bool hasSync2() const { return hasSync2_; }
 
     /// Enumerate the device's supported cooperative-matrix configurations via
     /// vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR. One human-readable
@@ -61,6 +66,9 @@ private:
     uint32_t computeQueueFamily_ = 0;
     VkQueue transferQueue_ = VK_NULL_HANDLE;
     uint32_t transferQueueFamily_ = UINT32_MAX;
+    VkQueue decodeQueue_ = VK_NULL_HANDLE;
+    uint32_t decodeQueueFamily_ = UINT32_MAX;
+    bool hasSync2_ = false;
 
     std::set<std::string> enabledExtensions_;
     std::string deviceName_;

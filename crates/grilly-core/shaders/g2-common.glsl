@@ -136,6 +136,30 @@ float div_rn(float a, float b) {
     return fma(r, y, q);
 }
 
+// a / b as torch divides, for the elementwise ops. Normal finite operands:
+// scaled to [1, 2), divided correctly rounded (div_rn), rescaled by a power
+// of two -- exact unless the quotient leaves the normal range, where it
+// overflows to inf or underflows (the card flushes a subnormal to zero).
+// Native division is not used at all: it is a reciprocal and a multiply, so
+// 3e38 / 3e38 came out 0 and inf / 3e38 NaN (the reciprocal flushed), and a
+// tiny numerator lost an ulp (div_rn's residual was subnormal). Zeros,
+// infinities and NaNs follow IEEE 754; a subnormal operand counts as zero,
+// as the card's arithmetic treats it.
+float div_ieee(float a, float b) {
+    const float FLT_MIN_N = 1.17549435e-38;
+    if (isnan(a) || isnan(b)) return a + b;
+    bool neg = ((floatBitsToUint(a) ^ floatBitsToUint(b)) & 0x80000000u) != 0u;
+    bool a0 = abs(a) < FLT_MIN_N, b0 = abs(b) < FLT_MIN_N;
+    if (isinf(a) || b0) {
+        if ((isinf(a) && isinf(b)) || (a0 && b0)) return uintBitsToFloat(0x7fc00000u);   // NaN
+        return uintBitsToFloat(neg ? 0xff800000u : 0x7f800000u);                       // +-inf
+    }
+    if (a0 || isinf(b)) return uintBitsToFloat(neg ? 0x80000000u : 0u);                 // +-0
+    int ea, eb;
+    float ma = frexp(a, ea), mb = frexp(b, eb);
+    return ldexp(div_rn(ma, mb), ea - eb);
+}
+
 // ── elementwise ops, shared by g2-unary, g2-binary and fused kernels ─────
 // One definition per op, so a fused kernel (grilly_core::fusion) computes
 // exactly what the unfused kernels do. Results are `precise`: no
@@ -146,7 +170,8 @@ const uint UN_NEG = 0, UN_ABS = 1, UN_SIGN = 2, UN_EXP = 3, UN_LOG = 4, UN_SQRT 
            UN_TANH = 7, UN_SIGMOID = 8, UN_ADD_S = 9, UN_MUL_S = 10, UN_RSUB_S = 11, UN_RDIV_S = 12,
            UN_POW_S = 13, UN_CLAMP = 14, UN_CLAMP_MASK = 15, UN_GELU = 16, UN_GELU_GRAD = 17,
            UN_IS_FINITE = 18, UN_IS_INF = 19, UN_IS_NAN = 20, UN_SIN = 21, UN_COS = 22, UN_FLOOR = 23, UN_CEIL = 24,
-           UN_TRUNC = 25, UN_ROUND = 26;
+           UN_TRUNC = 25, UN_ROUND = 26,
+           UN_LEAKY_RELU = 27, UN_LEAKY_RELU_GRAD = 28;
 
 // f(v; a, b)
 float g2_unary(uint op, float v, float a, float b) {
@@ -168,7 +193,7 @@ float g2_unary(uint op, float v, float a, float b) {
         case UN_ADD_S: r = v + a; break;
         case UN_MUL_S: r = v * a; break;
         case UN_RSUB_S: r = a - v; break;
-        case UN_RDIV_S: r = a / v; break;
+        case UN_RDIV_S: r = div_ieee(a, v); break;
         case UN_POW_S: r = power(v, a); break;
         case UN_CLAMP: r = min(max(v, a), b); break;
         case UN_CLAMP_MASK: r = (v >= a && v <= b) ? 1.0 : 0.0; break;
@@ -188,6 +213,9 @@ float g2_unary(uint op, float v, float a, float b) {
         case UN_CEIL: r = ceil(v); break;
         case UN_TRUNC: r = trunc(v); break;
         case UN_ROUND: r = roundEven(v); break;  // torch rounds half to even
+        // torch's rule: the slope applies wherever x > 0 is false (zero, NaN)
+        case UN_LEAKY_RELU: r = v > 0.0 ? v : v * a; break;
+        case UN_LEAKY_RELU_GRAD: r = v > 0.0 ? 1.0 : a; break;
         default: r = NAN;
     }
     return r;
@@ -196,7 +224,8 @@ float g2_unary(uint op, float v, float a, float b) {
 // Binary op codes; keep in sync with grilly_core::generic::Binary.
 // Comparisons give 1.0 / 0.0.
 const uint BIN_ADD = 0, BIN_SUB = 1, BIN_MUL = 2, BIN_DIV = 3, BIN_POW = 4, BIN_MAXIMUM = 5, BIN_MINIMUM = 6,
-           BIN_EQ = 7, BIN_NE = 8, BIN_GT = 9, BIN_GE = 10, BIN_LT = 11, BIN_LE = 12;
+           BIN_EQ = 7, BIN_NE = 8, BIN_GT = 9, BIN_GE = 10, BIN_LT = 11, BIN_LE = 12,
+           BIN_MASK = 13;
 
 // op(x, y)
 float g2_binary(uint op, float x, float y) {
@@ -205,7 +234,7 @@ float g2_binary(uint op, float x, float y) {
         case BIN_ADD: r = x + y; break;
         case BIN_SUB: r = x - y; break;
         case BIN_MUL: r = x * y; break;
-        case BIN_DIV: r = x / y; break;
+        case BIN_DIV: r = div_ieee(x, y); break;    // correctly rounded, as torch divides
         case BIN_POW: r = power(x, y); break;
         case BIN_MAXIMUM: r = (isnan(x) || isnan(y)) ? NAN : max(x, y); break;
         case BIN_MINIMUM: r = (isnan(x) || isnan(y)) ? NAN : min(x, y); break;
@@ -215,6 +244,12 @@ float g2_binary(uint op, float x, float y) {
         case BIN_GE: r = x >= y ? 1.0 : 0.0; break;
         case BIN_LT: r = x < y ? 1.0 : 0.0; break;
         case BIN_LE: r = x <= y ? 1.0 : 0.0; break;
+        // torch.where(y != 0, x, 0): a select, never x * y, so a masked-out
+        // element is +0.0 on every driver. x * 0.0 is -0.0 for negative x,
+        // and a driver may fold x * (c ? 1.0 : 0.0) into c ? x : 0.0
+        // (Vulkan does not promise signed zeros), so the product's sign
+        // depended on whether the mask was in the same kernel.
+        case BIN_MASK: r = y != 0.0 ? x : 0.0; break;
         default: r = NAN;
     }
     return r;
