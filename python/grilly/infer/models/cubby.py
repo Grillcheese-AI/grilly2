@@ -42,6 +42,16 @@ The computation follows CubbyLLM's own torch code op for op (its
   stream of at most ``max_length`` tokens needs ``max_length - window``
   rows, which is what :meth:`CubbyForCausalLM.make_cache` allocates.
 
+- **base-v2** (CubbyLLM's order 0144; every field at its default is the
+  450M): grouped-query attention (``num_key_value_heads``: the projection's
+  rows the queries, then the keys and values at fewer heads), anchor layers
+  (every ``anchor_every``-th attention layer over ``anchor_window`` tokens,
+  its own ring and live mask), and the MinGRU of order 0108's arm 3
+  (``cubby_v2.MinGRUConv``: one projection, a causal conv of ``conv`` taps on
+  the value path, the output ``h * silu(s)``; the SwiGLU on those layers
+  ``ffn_hidden_mingru`` wide). The tied head needs nothing here: the export
+  writes the table, its scale folded in, as ``lm_head``.
+
 The parameter names are this file's, not CubbyLLM's pickle layout: a
 checkpoint is exported to safetensors under these names on the CubbyLLM
 side, so this model loads with ``load_state_dict(load_file(path),
@@ -103,10 +113,35 @@ class CubbyConfig:
     #: oldest is overwritten; ``make_cache`` allocates fewer when the
     #: stream's length is known
     mem_capacity: int = 16384
+    #: base-v2 (CubbyLLM's order 0144); each field at its default is the 450M's model.
+    #: key-value heads the query heads share (grouped-query attention); None = one each
+    num_key_value_heads: int | None = None
+    #: every ``anchor_every``-th attention layer (the 3rd, 6th, ...) attends over
+    #: ``anchor_window`` tokens, the others over ``window``; 0 = no anchors
+    anchor_every: int = 0
+    anchor_window: int = 2048
+    #: the MinGRU of CubbyLLM's order 0108, arm 3 (``cubby_v2.MinGRUConv``): a causal depthwise
+    #: conv of ``conv`` taps on the value path, an output gate (``out_gate`` "silu"), and the
+    #: SwiGLU on those layers ``ffn_hidden_mingru`` wide. ``highway`` gated ("mixer", "both")
+    #: is not ported.
+    highway: str = "off"
+    conv: int = 0
+    out_gate: str = "off"
+    ffn_hidden_mingru: int | None = None
 
     def __post_init__(self) -> None:
         if self.vocab_real is None:
             self.vocab_real = self.vocab_size
+        if self.num_key_value_heads is None:
+            self.num_key_value_heads = self.num_attention_heads
+        if self.num_key_value_heads < 1 or self.num_attention_heads % self.num_key_value_heads:
+            raise ValueError(f"num_attention_heads {self.num_attention_heads} must be a multiple of "
+                             f"num_key_value_heads {self.num_key_value_heads}")
+        if self.anchor_every < 0 or self.anchor_window < 1:
+            raise ValueError("anchor_every must be 0 (no anchors) or positive, anchor_window at least 1")
+        if self.highway != "off" or self.conv < 0 or self.out_gate not in ("off", "silu"):
+            raise ValueError(f"highway {self.highway!r}, conv {self.conv}, out_gate {self.out_gate!r}: "
+                             "only highway 'off' with conv >= 0 and out_gate 'off' or 'silu' is ported")
         if self.hidden_size % self.num_attention_heads:
             raise ValueError(f"hidden_size {self.hidden_size} is not divisible by "
                              f"num_attention_heads {self.num_attention_heads}")
@@ -128,6 +163,21 @@ class CubbyConfig:
 
     def is_memory(self, layer: int) -> bool:
         return self.mem_every > 0 and layer % self.mem_every == 0
+
+    def window_of(self, layer: int) -> int:
+        """The attention window of ``layer``: ``anchor_window`` on every ``anchor_every``-th attention layer
+        (CubbyLLM's ``gqa_attn.is_anchor``: rank r, from 0, is an anchor when ``(r + 1) % anchor_every == 0``)."""
+        rank = self.attention_layers.index(layer)
+        return self.anchor_window if self.anchor_every and (rank + 1) % self.anchor_every == 0 else self.window
+
+    @property
+    def windows(self) -> tuple:
+        """The distinct attention windows, each with a live mask and a write slot in a state."""
+        return tuple(sorted({self.window, *(self.window_of(i) for i in self.attention_layers)}))
+
+    @property
+    def v2_mingru(self) -> bool:
+        return self.conv > 0 or self.out_gate != "off"
 
     @property
     def attention_layers(self) -> tuple:
@@ -164,18 +214,26 @@ class CubbyState:
     ``mem_live`` is the store's mask, one for every memory layer, since all
     of them age the same token at the same step. Every row of the batch has
     its own store, so sampled batches read their own pasts.
+
+    base-v2: a ring has ``num_key_value_heads`` heads and its layer's window
+    (``anchor_window`` on an anchor); ``lives`` holds one mask per window,
+    ``live`` the base window's. With a conv, each recurrent layer also keeps
+    its last ``conv - 1`` value-path inputs, oldest first, in ``past``.
     """
 
     def __init__(self, config: CubbyConfig, batch_size: int, capacity: int | None = None) -> None:
         c = config
         self.window = c.window
         self.capacity = c.mem_capacity if capacity is None else max(int(capacity), c.mem_topk)
-        ring = (batch_size, c.num_attention_heads, c.window, c.head_dim)
+        rings = [(batch_size, c.num_key_value_heads, c.window_of(i), c.head_dim) for i in c.attention_layers]
         self.ctx_sum = zeros((batch_size, c.hidden_size))
         self.recurrent = [zeros((batch_size, c.hidden_size)) for _ in c.recurrent_layers]
-        self.keys = [zeros(ring) for _ in c.attention_layers]
-        self.values = [zeros(ring) for _ in c.attention_layers]
-        self.live = full((1, 1, 1, c.window), float("-inf"))
+        taps = c.conv - 1 if c.conv > 1 else 0
+        self.past = [zeros((batch_size, taps, c.hidden_size)) for _ in c.recurrent_layers] if taps else []
+        self.keys = [zeros(r) for r in rings]
+        self.values = [zeros(r) for r in rings]
+        self.lives = {w: full((1, 1, 1, w), float("-inf")) for w in c.windows}
+        self.live = self.lives[c.window]
         mem = c.memory_layers
         self.mem_keys = [zeros((batch_size, self.capacity, c.mem_key)) for _ in mem]
         self.mem_keys_n = [zeros((batch_size, self.capacity, c.mem_key)) for _ in mem]
@@ -187,7 +245,7 @@ class CubbyState:
 
     def buffers(self) -> list:
         """Every per-stream tensor, the ones ``nbytes`` counts."""
-        return [self.ctx_sum, *self.recurrent, *self.keys, *self.values, *self.mem_keys,
+        return [self.ctx_sum, *self.recurrent, *self.past, *self.keys, *self.values, *self.mem_keys,
                 *self.mem_keys_n, *self.mem_values, *self.mem_k_ring, *self.mem_v_ring]
 
     def get_seq_length(self, layer: int = 0) -> int:
@@ -198,7 +256,8 @@ class CubbyState:
         """Forget every token; the buffers stay allocated."""
         for t in self.buffers():
             t.zero_()
-        self.live.fill_(float("-inf"))
+        for live in self.lives.values():
+            live.fill_(float("-inf"))
         self.mem_live.fill_(float("-inf"))
         self.position = 0
 
@@ -207,6 +266,7 @@ class CubbyState:
         dropped its finished streams."""
         self.ctx_sum = self.ctx_sum.index_select(0, index)
         self.recurrent = [h.index_select(0, index) for h in self.recurrent]
+        self.past = [p.index_select(0, index) for p in self.past]
         self.keys = [k.index_select(0, index) for k in self.keys]
         self.values = [v.index_select(0, index) for v in self.values]
         for name in ("mem_keys", "mem_keys_n", "mem_values", "mem_k_ring", "mem_v_ring"):
@@ -239,19 +299,33 @@ class CubbyRouter(nn.Module):
 
 class CubbyAttention(nn.Module):
     """Causal attention over the last ``window`` tokens, rotary positions,
-    one fused q/k/v projection, no biases."""
+    one fused q/k/v projection, no biases. With fewer key-value heads than
+    query heads (base-v2) the projection's rows are the queries, then the
+    keys and the values at ``num_key_value_heads`` heads, each key-value head
+    serving ``heads / kv_heads`` query heads in a row (torch's
+    ``repeat_interleave``, as CubbyLLM's ``gqa_attn`` computes it)."""
 
-    def __init__(self, config: CubbyConfig, slot: int) -> None:
+    def __init__(self, config: CubbyConfig, slot: int, window: int | None = None) -> None:
         super().__init__()
         self.slot = slot  # which ring in CubbyState
-        self.heads, self.head_dim, self.window = config.num_attention_heads, config.head_dim, config.window
-        self.qkv = nn.Linear(config.hidden_size, 3 * config.hidden_size, bias=False)
+        self.heads, self.head_dim = config.num_attention_heads, config.head_dim
+        self.kv_heads = config.num_key_value_heads
+        self.window = config.window if window is None else int(window)
+        self.gqa = self.kv_heads != self.heads
+        rows = (self.heads + 2 * self.kv_heads) * self.head_dim
+        self.qkv = nn.Linear(config.hidden_size, rows, bias=False)
         self.o_proj = nn.Linear(config.hidden_size, config.hidden_size, bias=False)
 
     def _qkv(self, x: Tensor):
         b, t, d = x.shape
-        q, k, v = self.qkv(x).chunk(3, -1)
-        return tuple(y.reshape(b, t, self.heads, self.head_dim).transpose(1, 2) for y in (q, k, v))
+        if not self.gqa:
+            q, k, v = self.qkv(x).chunk(3, -1)
+            return tuple(y.reshape(b, t, self.heads, self.head_dim).transpose(1, 2) for y in (q, k, v))
+        y, nq, nk = self.qkv(x), self.heads * self.head_dim, self.kv_heads * self.head_dim
+        q = y.narrow(-1, 0, nq).reshape(b, t, self.heads, self.head_dim).transpose(1, 2)
+        k = y.narrow(-1, nq, nk).reshape(b, t, self.kv_heads, self.head_dim).transpose(1, 2)
+        v = y.narrow(-1, nq + nk, nk).reshape(b, t, self.kv_heads, self.head_dim).transpose(1, 2)
+        return q, k, v
 
     def forward(self, x: Tensor, cos: Tensor, sin: Tensor, state: CubbyState | None) -> Tensor:
         """A whole sequence from position 0. With ``state``, the last
@@ -263,7 +337,7 @@ class CubbyAttention(nn.Module):
         i = arange(t).unsqueeze(1)
         j = arange(t).unsqueeze(0)
         keep = (i >= j) & ((i - j) < self.window)
-        out = F.scaled_dot_product_attention(q, k, v, attn_mask=keep)
+        out = F.scaled_dot_product_attention(q, k, v, attn_mask=keep, enable_gqa=self.gqa)
         if state is not None:
             m = min(t, self.window)
             slots = tensor([p % self.window for p in range(t - m, t)], dtype=int64)
@@ -271,9 +345,10 @@ class CubbyAttention(nn.Module):
             state.values[self.slot].index_copy_(2, slots, v.narrow(2, t - m, m).contiguous())
         return self.o_proj(out.transpose(1, 2).reshape(b, t, d))
 
-    def step(self, x: Tensor, cos: Tensor, sin: Tensor, state: CubbyState, slot: Tensor) -> Tensor:
-        """One token at ``state.position``, against the ring."""
+    def step(self, x: Tensor, cos: Tensor, sin: Tensor, state: CubbyState, slots: dict) -> Tensor:
+        """One token at ``state.position``, against the ring (``slots``: each window's write slot)."""
         b, _, d = x.shape
+        slot = slots[self.window]
         q, k, v = self._qkv(x)
         pos = state.position
         cos, sin = cos.narrow(0, pos, 1), sin.narrow(0, pos, 1)
@@ -281,8 +356,18 @@ class CubbyAttention(nn.Module):
         keys, values = state.keys[self.slot], state.values[self.slot]
         keys.index_copy_(2, slot, k.contiguous())
         values.index_copy_(2, slot, v.contiguous())
-        out = F.scaled_dot_product_attention(q, keys, values, attn_mask=state.live)
+        out = F.scaled_dot_product_attention(q, keys, values, attn_mask=state.lives[self.window], enable_gqa=self.gqa)
         return self.o_proj(out.transpose(1, 2).reshape(b, 1, d))
+
+
+def _scan(x_scan: Tensor, a: Tensor) -> Tensor:
+    """``h_t = a_t * h_{t-1} + x_t`` from ``h_0 = 0`` over dim 1, by the log-domain scan:
+    ``h = exp(a* + lcse(log x+ - a*)) - exp(a* + lcse(log x- - a*))`` with ``a* = cumsum(log a)``,
+    positive and negative parts apart."""
+    a_star = a.clamp(min=_LOG_FLOOR).log().cumsum(1)
+    pos = (x_scan.clamp(min=0) + _SCAN_EPS).log() - a_star
+    neg = ((-x_scan).clamp(min=0) + _SCAN_EPS).log() - a_star
+    return (a_star + pos.logcumsumexp(1)).exp() - (a_star + neg.logcumsumexp(1)).exp()
 
 
 class MinGRU(nn.Module):
@@ -306,11 +391,7 @@ class MinGRU(nn.Module):
         """A whole sequence from ``h_0 = 0``, by the log-domain scan:
         ``h = exp(a* + lcse(log x+ - a*)) - exp(a* + lcse(log x- - a*))``
         with ``a* = cumsum(log a)``, positive and negative parts apart."""
-        x_scan, a = self._terms(x)
-        a_star = a.clamp(min=_LOG_FLOOR).log().cumsum(1)
-        pos = (x_scan.clamp(min=0) + _SCAN_EPS).log() - a_star
-        neg = ((-x_scan).clamp(min=0) + _SCAN_EPS).log() - a_star
-        h = (a_star + pos.logcumsumexp(1)).exp() - (a_star + neg.logcumsumexp(1)).exp()
+        h = _scan(*self._terms(x))
         if state is not None:
             t = h.shape[1]
             state.recurrent[self.slot].copy_(h.narrow(1, t - 1, 1).reshape(h.shape[0], h.shape[2]))
@@ -326,11 +407,13 @@ class MinGRU(nn.Module):
 
 
 class CubbyMLP(nn.Module):
-    """``down(silu(gate(x)) * up(x))`` at ``ffn_mult`` times the width."""
+    """``down(silu(gate(x)) * up(x))`` at ``ffn_mult`` times the width (``hidden`` wide when given:
+    base-v2's MinGRU layers, trimmed for the output gate)."""
 
-    def __init__(self, config: CubbyConfig) -> None:
+    def __init__(self, config: CubbyConfig, hidden: int | None = None) -> None:
         super().__init__()
-        d, w = config.hidden_size, config.ffn_mult * config.hidden_size
+        d = config.hidden_size
+        w = config.ffn_mult * d if hidden is None else int(hidden)
         self.gate_proj = nn.Linear(d, w, bias=False)
         self.up_proj = nn.Linear(d, w, bias=False)
         self.down_proj = nn.Linear(w, d, bias=False)
@@ -440,12 +523,18 @@ class CubbyLayer(nn.Module):
         super().__init__()
         self.is_attention, self.is_memory = config.is_attention(layer), config.is_memory(layer)
         self.mixer_norm = nn.RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
-        self.mixer = CubbyAttention(config, slot) if self.is_attention else MinGRU(config, slot)
+        if self.is_attention:
+            self.mixer = CubbyAttention(config, slot, config.window_of(layer))
+        elif config.v2_mingru:
+            from .cubby_v2 import MinGRUConv      # imports this module: here, once it is loaded
+            self.mixer = MinGRUConv(config, slot)
+        else:
+            self.mixer = MinGRU(config, slot)
         if self.is_memory:
             self.memory_norm = nn.RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
             self.memory = CubbyMemory(config, mem_slot)
         self.ffn_norm = nn.RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
-        self.ffn = CubbyMLP(config)
+        self.ffn = CubbyMLP(config, None if self.is_attention else config.ffn_hidden_mingru)
 
     def forward(self, x: Tensor, cos: Tensor, sin: Tensor, state: CubbyState | None, read=None) -> Tensor:
         y = self.mixer_norm(x)
@@ -455,11 +544,11 @@ class CubbyLayer(nn.Module):
         x = _read(x, read)
         return x + self.ffn(self.ffn_norm(x))
 
-    def step(self, x: Tensor, cos: Tensor, sin: Tensor, state: CubbyState, slot: Tensor, read=None) -> Tensor:
+    def step(self, x: Tensor, cos: Tensor, sin: Tensor, state: CubbyState, slots: dict, read=None) -> Tensor:
         y = self.mixer_norm(x)
-        x = x + (self.mixer.step(y, cos, sin, state, slot) if self.is_attention else self.mixer.step(y, state))
+        x = x + (self.mixer.step(y, cos, sin, state, slots) if self.is_attention else self.mixer.step(y, state))
         if self.is_memory:
-            x = x + self.memory.step(self.memory_norm(x), state, slot)
+            x = x + self.memory.step(self.memory_norm(x), state, slots[state.window])
         x = _read(x, read)
         return x + self.ffn(self.ffn_norm(x))
 
@@ -602,16 +691,18 @@ class CubbyForCausalLM(nn.Module, GenerationMixin):
         reads = [spatial.read if spatial is not None and i == spatial.at else None for i in range(len(layers))]
         window = self.config.window
         if start:
-            slot = tensor([start % window], dtype=int64)
-            state.live.index_fill_(3, slot, 0.0)
+            slots = {w: tensor([start % w], dtype=int64) for w in state.lives}
+            for w, live in state.lives.items():
+                live.index_fill_(3, slots[w], 0.0)
             for layer, read in zip(layers, reads):
-                x = layer.step(x, cos, sin, state, slot, read)
+                x = layer.step(x, cos, sin, state, slots, read)
             if state.mem_keys and start >= window:          # the token aged this step is now readable
                 state.mem_live.index_fill_(2, tensor([(start - window) % state.capacity], dtype=int64), 0.0)
         else:
             if state is not None:
-                m = min(t, window)
-                state.live.index_fill_(3, tensor([p % window for p in range(t - m, t)], dtype=int64), 0.0)
+                for w, live in state.lives.items():
+                    m = min(t, w)
+                    live.index_fill_(3, tensor([p % w for p in range(t - m, t)], dtype=int64), 0.0)
             for layer, read in zip(layers, reads):
                 x = layer(x, cos, sin, state, read)
             if state is not None and state.mem_keys:
