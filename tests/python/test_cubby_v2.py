@@ -45,7 +45,7 @@ def test_each_attention_layer_has_its_window(v2):
     assert c.attention_layers == (0, 3, 6) and [c.window_of(i) for i in c.attention_layers] == [4, 4, 8]
     state = v2.make_cache(1, 0)
     assert [tuple(k.shape) for k in state.keys] == [(1, 2, 4, 4), (1, 2, 4, 4), (1, 2, 8, 4)]
-    assert sorted(state.lives) == [4, 8] and [tuple(p.shape) for p in state.past] == [(1, 3, 16)] * 4
+    assert sorted(state.lives) == [4, 8] and [[tuple(t.shape) for t in p] for p in state.past] == [[(1, 16)] * 3] * 4
 
 
 def _ids(x):
@@ -67,6 +67,29 @@ def test_decode_is_the_forward_and_the_state_keeps_its_size(v2):
     assert np.abs(np.stack(got) - want).max() <= tol                    # 20 > 8: both rings wrap
     assert np.abs(half - want[:9]).max() <= tol
     assert np.abs(np.stack(rest) - want[9:]).max() <= tol              # a prompt leaves the steps' state
+
+
+def test_selected_rows_continue_as_they_would_have(v2):
+    x = np.random.default_rng(2).integers(0, 40, (2, 14))
+    with grilly.no_grad():
+        both = v2.make_cache(2, 0)
+        v2(_ids(x[:, :5]), past_key_values=both)
+        both.select_rows(grilly.tensor([1]))
+        got = [v2(_ids(x[1:, s:s + 1]), past_key_values=both).logits.numpy()[0, -1] for s in range(5, 14)]
+        want = v2(_ids(x[1:])).logits.numpy()[0, 5:]
+    assert np.abs(np.stack(got) - want).max() <= 1e-4 * max(1.0, float(np.abs(want).max()))
+
+
+def test_a_steps_kernel_is_built_once(v2):
+    """The step after the projection is one fused kernel whose graph is fixed: later tokens reuse it."""
+    with grilly.no_grad():
+        cache = v2.make_cache(1, 0)
+        for t in (1, 2, 3):
+            v2(_ids([[t]]), past_key_values=cache)
+        n = grilly._C.generated_kernel_count()
+        for t in (4, 5, 6):
+            v2(_ids([[t]]), past_key_values=cache)
+    assert grilly._C.generated_kernel_count() == n
 
 
 def test_a_config_at_its_defaults_is_the_450ms_model():

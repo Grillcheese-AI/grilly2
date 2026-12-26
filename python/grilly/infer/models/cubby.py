@@ -218,7 +218,9 @@ class CubbyState:
     base-v2: a ring has ``num_key_value_heads`` heads and its layer's window
     (``anchor_window`` on an anchor); ``lives`` holds one mask per window,
     ``live`` the base window's. With a conv, each recurrent layer also keeps
-    its last ``conv - 1`` value-path inputs, oldest first, in ``past``.
+    its last ``conv - 1`` value-path inputs in ``past``: a list of
+    (batch, hidden), oldest first, which a step shifts by dropping the
+    oldest and appending its own (``cubby_v2.MinGRUConv.step``).
     """
 
     def __init__(self, config: CubbyConfig, batch_size: int, capacity: int | None = None) -> None:
@@ -229,7 +231,8 @@ class CubbyState:
         self.ctx_sum = zeros((batch_size, c.hidden_size))
         self.recurrent = [zeros((batch_size, c.hidden_size)) for _ in c.recurrent_layers]
         taps = c.conv - 1 if c.conv > 1 else 0
-        self.past = [zeros((batch_size, taps, c.hidden_size)) for _ in c.recurrent_layers] if taps else []
+        self.past = [[zeros((batch_size, c.hidden_size)) for _ in range(taps)]
+                     for _ in c.recurrent_layers] if taps else []
         self.keys = [zeros(r) for r in rings]
         self.values = [zeros(r) for r in rings]
         self.lives = {w: full((1, 1, 1, w), float("-inf")) for w in c.windows}
@@ -245,8 +248,8 @@ class CubbyState:
 
     def buffers(self) -> list:
         """Every per-stream tensor, the ones ``nbytes`` counts."""
-        return [self.ctx_sum, *self.recurrent, *self.past, *self.keys, *self.values, *self.mem_keys,
-                *self.mem_keys_n, *self.mem_values, *self.mem_k_ring, *self.mem_v_ring]
+        return [self.ctx_sum, *self.recurrent, *(t for p in self.past for t in p), *self.keys, *self.values,
+                *self.mem_keys, *self.mem_keys_n, *self.mem_values, *self.mem_k_ring, *self.mem_v_ring]
 
     def get_seq_length(self, layer: int = 0) -> int:
         """Tokens this state has taken in (Hugging Face's name)."""
@@ -266,7 +269,7 @@ class CubbyState:
         dropped its finished streams."""
         self.ctx_sum = self.ctx_sum.index_select(0, index)
         self.recurrent = [h.index_select(0, index) for h in self.recurrent]
-        self.past = [p.index_select(0, index) for p in self.past]
+        self.past = [[t.index_select(0, index) for t in p] for p in self.past]
         self.keys = [k.index_select(0, index) for k in self.keys]
         self.values = [v.index_select(0, index) for v in self.values]
         for name in ("mem_keys", "mem_keys_n", "mem_values", "mem_k_ring", "mem_v_ring"):
