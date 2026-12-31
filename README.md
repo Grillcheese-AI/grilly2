@@ -1,8 +1,6 @@
 # grilly2
 
-The torch API on Vulkan, for the GPUs torch will not train on — consumer AMD and
-Intel cards, and Windows. Early work; `docs/boundary.md` covers how the core
-talks to the GPU, and `docs/testing.md` how every op is checked.
+** Documentation is available at [https://grillcheeseai.com/grilly2](https://grillcheeseai.com/en/grilly2) **
 
 The torch API on Vulkan, for the GPUs torch will not train on: consumer AMD
 and Intel cards, and Windows.
@@ -24,26 +22,7 @@ print(x.grad)                   # tensor([[8.0000, 12.0000],
                                 #         [8.0000, 12.0000]])
 ```
 
-It prints which interpreter, which install and which device, then runs a real
-kernel. Paste all of it into a bug report. It never raises — a diagnostic that
-crashes on a broken install has diagnosed nothing.
-
-### On Google Colab
-
-[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/Grillcheese-AI/grilly2/blob/main/notebooks/colab.ipynb)
-
-Open the notebook with the badge, pick a T4 GPU runtime, and run all. It sets up
-Vulkan on Colab's NVIDIA driver (which Colab mounts but does not register),
-checks grilly against torch on CUDA, and generates text with an int8 model. To
-try an unreleased branch, set `BUILD_FROM_SOURCE = True` and `GRILLY_REF` in its
-first cell; the build took 1.2 minutes on a T4 runtime.
-
-**On NVIDIA, 0.1.0 cannot run attention**: its flash-attention kernels need more
-shared memory than NVIDIA's driver allows. The source is fixed, so build from
-source until a newer release. `docs/colab.md` covers the settings, timings,
-what is known not to work on NVIDIA yet, and how to debug a failure.
-
-## Building from source
+## Install
 
 ```sh
 pip install grilly2
@@ -60,25 +39,25 @@ v1, a different project, and both install a top-level `grilly` package: pip
 lets one silently overwrite the other. If v1 is installed,
 `pip uninstall grilly` first.
 
-| variable | effect |
-|---|---|
-| `VMA_INCLUDE_DIR` | VulkanMemoryAllocator include directory; default is the submodule |
-| `GRILLY_SHADER_DIR` | an extra SPIR-V directory, loaded after the kernels baked into the binary, so a kernel can be replaced without a rebuild |
-| `GRILLY_PYTHON` | interpreter with torch and numpy, used by the op tests as the reference; default `python` |
-| `GRILLY_VERBOSE` | set to 1 to print the device bring-up log |
-| `GRILLY_LAUNCH_BLOCKING` | set to 1 to submit and wait after every kernel launch (as `CUDA_LAUNCH_BLOCKING`), for diagnosis |
-| `ALLOW_CPU_VULKAN` | set to 1 to accept a software Vulkan device (Mesa lavapipe / llvmpipe) when no GPU is present; how CI runs the kernels |
-| `VK_GPU_INDEX` | pick a Vulkan device by index, overriding the default (discrete first, then NVIDIA, then AMD) |
+Extras: `pip install "grilly2[huggingface]"` for Hugging Face models and
+tokenizers, `pip install "grilly2[video]"` for reading and writing video
+files.
 
-The GPU tests need a Vulkan 1.2 device. The op tests compare every op against
-torch on CPU, so they also need torch installed for `GRILLY_PYTHON`.
+### On Google Colab
 
-CI (`.github/workflows/ci.yml`) has no GPU, so it builds both wheels and runs
-both suites on lavapipe, a software Vulkan driver. That checks the numbers,
-not the speed: timing, memory placement and the fence timeout still need real
-hardware. The Colab notebook runs both suites on an NVIDIA GPU, with nothing
-skipped (`docs/colab.md`). Releases (`release.yml`) build a Windows and a Linux
-(`manylinux_2_34`) abi3 wheel and an sdist, and publish to PyPI on a `v*` tag.
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/Grillcheese-AI/grilly2/blob/main/notebooks/colab.ipynb)
+
+Open the notebook with the badge, pick a T4 GPU runtime, and run all. It sets up
+Vulkan on Colab's NVIDIA driver (which Colab mounts but does not register),
+checks grilly against torch on CUDA, and generates text with an int8 model. To
+try an unreleased branch, set `BUILD_FROM_SOURCE = True` and `GRILLY_REF` in its
+first cell; the build took 1.2 minutes on a T4 runtime.
+
+**On NVIDIA, use 0.2.1 or newer.** Earlier releases cannot run attention there:
+their kernels need more shared memory than NVIDIA's driver allows. Sampled
+generation on NVIDIA still has known failures; greedy generation is fine.
+[docs/colab.md](https://github.com/Grillcheese-AI/grilly2/blob/main/docs/colab.md)
+covers the settings, timings, those failures, and how to debug one.
 
 ## What it does
 
@@ -247,7 +226,8 @@ Environment variables:
 CI (`.github/workflows/ci.yml`) has no GPU, so it builds the wheels and runs
 both suites on lavapipe, a software Vulkan driver. That checks the numbers,
 not the speed: timing, memory placement and the fence timeout need real
-hardware. Releases (`release.yml`) build a Windows and a Linux
+hardware. The Colab notebook can run both suites on an NVIDIA GPU, with nothing
+skipped. Releases (`release.yml`) build a Windows and a Linux
 (`manylinux_2_34`) abi3 wheel and an sdist, and publish to PyPI when a `v*`
 tag matching the version in `pyproject.toml` is pushed.
 
