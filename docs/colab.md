@@ -79,18 +79,16 @@ last, or restart the runtime afterwards.
 
 ## NVIDIA status
 
-**grilly2 0.1.0 cannot run attention on NVIDIA GPUs.** Its flash-attention
-kernels declare 52–54 KiB of shared memory per workgroup. NVIDIA's Vulkan
-driver allows 48 KiB (`maxComputeSharedMemorySize` = 49,152 bytes), so the
-first prefill of any model loses the device (`VK_ERROR_DEVICE_LOST`). AMD and
-lavapipe allow 64 KiB, which is why neither development nor CI caught it.
+**Use grilly2 0.2.1 or newer on NVIDIA GPUs.** 0.1.0 and 0.2.0 cannot run
+attention there. Their flash-attention kernels declare 52–54 KiB of shared
+memory per workgroup, and NVIDIA's Vulkan driver allows 48 KiB
+(`maxComputeSharedMemorySize` = 49,152 bytes), so the first prefill of any
+model loses the device (`VK_ERROR_DEVICE_LOST`). AMD and lavapipe allow
+64 KiB, which is why neither development nor CI caught it. A test now holds
+every kernel to 48 KiB.
 
-The source fixes it after 0.1.0. A test now holds every kernel to 48 KiB. Until
-a release carries the fix, set `BUILD_FROM_SOURCE = True`. With the 0.1.0
-wheel on an NVIDIA GPU, step 5 stops with that message rather than taking
-the runtime down.
-
-With the fix, on a T4 (driver 580.82.07, Ubuntu 24.04, Python 3.13):
+With the fix, built from its branch before 0.2.1, on a T4 (driver 580.82.07,
+Ubuntu 24.04, Python 3.13):
 
 | check | result |
 |---|---|

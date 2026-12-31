@@ -2,6 +2,34 @@
 
 `grilly2` on PyPI, `import grilly` in code. Each version lists what changed since the one before it on PyPI.
 
+## 0.2.2
+
+**Fixed**
+
+- The optional extras that 0.2.1 dropped by mistake are back:
+  - `grilly2[video]` installs PyAV, which `grilly.video.decode` and `encode` need;
+  - `grilly2[huggingface]` installs `jinja2`, which chat templates need;
+  - `grilly2[test]` pins torch and transformers to the versions CI uses.
+- The README, which is also the PyPI page, has its install section back, and its NVIDIA note is current.
+
+## 0.2.1 — 2026-12-21
+
+**Fixed**
+
+- Attention runs on NVIDIA GPUs: the flash-attention kernels fit the 48 KiB of shared memory NVIDIA allows. On an
+  RX 6750 XT the attention backward pass is about 20% slower than in 0.2.0 (#6).
+- `GRILLY_SHADER_DIR` can replace a built-in kernel, not only add one (#6).
+- Clamp's gradient and `linear`'s backward give the same results on every driver (#14).
+
+**New**
+
+- A Colab notebook for NVIDIA GPUs, and its guide, `docs/colab.md` (#5).
+
+**Known issue**
+
+- The `video` extra, and `jinja2` in the `huggingface` extra, are missing. Use 0.2.2, or install `av` and `jinja2`
+  yourself.
+
 ## 0.2.0 — 2026-12-15
 
 **New**
